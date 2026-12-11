@@ -45,7 +45,7 @@ class OutputCapRetryTest {
                     ))
                     .build()
             }.build(),
-            configProvider = { ProviderConfig("https://api.example.com/v1", "test-key", model) },
+            configProvider = { _ -> ProviderConfig("https://api.example.com/v1", "test-key", model) },
             modelHealth = object : OpenAiCompatibleClient.ModelHealth {
                 override fun unavailable(model: String) { unavailable += model }
                 override fun worked(model: String) { worked += model }

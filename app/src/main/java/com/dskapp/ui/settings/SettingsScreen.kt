@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -50,6 +51,8 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.dskapp.data.ai.ApiType
+import com.dskapp.data.settings.ServerPresets
 import com.dskapp.data.settings.SettingsRepository
 import com.dskapp.ui.components.MODEL_LIST_BOX_HEIGHT
 import com.dskapp.ui.components.ScrollableModelList
@@ -138,11 +141,48 @@ fun SettingsScreen(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            val selectedPreset = ServerPresets.preset(state.serverId)
+                ?: ServerPresets.ALL.first { it.id == ServerPresets.MAIN_ID }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                ServerPresets.ALL.forEach { preset ->
+                    val hasKey = if (preset.id == state.serverId) {
+                        state.hasStoredKey
+                    } else {
+                        state.servers.any { it.id == preset.id && it.hasKey }
+                    }
+                    FilterChip(
+                        selected = state.serverId == preset.id,
+                        onClick = { viewModel.selectServer(preset.id) },
+                        label = { Text(preset.name + if (hasKey) " ✓" else "") }
+                    )
+                }
+            }
+
+            Text(
+                text = "서버마다 키를 따로 저장합니다. 아래 모델 목록에는 키를 넣은 모든 서버의 모델이 함께 나오고, 고른 모델의 서버로 요청이 갑니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
             OutlinedTextField(
                 value = state.baseUrl,
                 onValueChange = viewModel::onBaseUrlChange,
                 label = { Text("서버 주소 (Base URL)") },
-                placeholder = { Text("https://api.river.ai/v1") },
+                placeholder = {
+                    Text(
+                        if (state.serverId == ServerPresets.MAIN_ID) {
+                            "https://api.river.ai/v1"
+                        } else {
+                            selectedPreset.baseUrl
+                        }
+                    )
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
@@ -152,15 +192,45 @@ fun SettingsScreen(
                 onValueChange = viewModel::onApiKeyChange,
                 label = { Text("API 키") },
                 placeholder = {
-                    Text(if (state.hasStoredKey) "저장된 키 사용 중 (변경 시 입력)" else "rv_...")
+                    Text(
+                        if (state.hasStoredKey) {
+                            "저장된 키 사용 중 (변경 시 입력)"
+                        } else {
+                            selectedPreset.keyHint
+                        }
+                    )
                 },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth()
             )
 
-            // Directly under the connection fields: the full model list in its own scroll box.
-            // The box has a fixed height, so it scrolls inside this page instead of growing it.
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    ApiType.AUTO to "자동",
+                    ApiType.CHAT to "Chat Completions",
+                    ApiType.RESPONSES to "Responses"
+                ).forEach { (type, label) ->
+                    FilterChip(
+                        selected = state.apiType == type,
+                        onClick = { viewModel.onApiTypeChange(type) },
+                        label = { Text(label) }
+                    )
+                }
+            }
+
+            Text(
+                text = "freegg·Omni 처럼 Responses API 만 받는 서버는 'Responses'. 자동은 거절을 보고 스스로 바꿉니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            // The unified model list has its own fixed-height scroll box.
             ModelPicker(
                 models = state.availableModels,
                 selected = state.model,
@@ -201,7 +271,7 @@ fun SettingsScreen(
                     .fillMaxWidth()
                     .height(48.dp)
             ) {
-                Text("저장")
+                Text("저장 (" + selectedPreset.name + ")")
             }
 
             // Free-text entry for a model id that the server does not list.

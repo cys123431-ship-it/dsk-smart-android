@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import com.dskapp.agent.AgentLevel
+import com.dskapp.data.ai.ApiType
 import com.dskapp.data.ai.ModelCatalog
 import com.dskapp.data.ai.OpenAiCompatibleClient
 import com.dskapp.data.ai.ProviderConfig
@@ -56,24 +57,95 @@ class SettingsRepository(context: Context) {
         removeLegacyStorageOnce()
     }
 
-    /**
-     * Current endpoint config for the AI client. The key is decrypted here (not held in
-     * [AppSettings]) so it is never kept in a long-lived public state object.
-     */
-    fun providerConfig(): ProviderConfig {
+    /** Credentials are decrypted on demand and never stored in public settings state. */
+    fun providerConfig(): ProviderConfig = providerConfigFor(null)
+
+    fun providerConfigFor(modelKey: String?): ProviderConfig {
         val settings = readState()
-        // readApiKey() drops an undecryptable blob, but readState() still reports hasApiKey
-        // from the prefs file. Reconcile here so the UI stops claiming "설정 완료" and asks
-        // for the key again instead of failing every request with 401.
-        val key = readApiKey()
-        if (key.isEmpty() && settings.hasApiKey) {
-            _state.value = _state.value.copy(hasApiKey = false)
+        val selected = modelKey?.takeIf { it.isNotBlank() } ?: settings.model
+        val (serverId, model) = ServerPresets.split(selected)
+        return serverConfig(serverId).copy(model = model, modelKey = selected)
+    }
+
+    /** A model-free configuration for model listing and connection checks. */
+    fun serverConfig(serverId: String): ProviderConfig {
+        require(ServerPresets.preset(serverId) != null) { "알 수 없는 서버입니다." }
+        val settings = readState()
+        val server = settings.servers.first { it.id == serverId }
+        val key = if (serverId == ServerPresets.MAIN_ID) {
+            readApiKey()
+        } else {
+            readServerApiKey(serverId)
         }
+        // Reconcile both legacy main fields and the UI-safe server presence flags.
+        if (key.isEmpty() && server.hasKey) refresh()
         return ProviderConfig(
-            baseUrl = settings.baseUrl,
+            baseUrl = server.baseUrl,
             apiKey = key,
-            model = settings.model
+            model = "",
+            apiType = server.apiType
         )
+    }
+
+    fun saveServer(serverId: String, baseUrl: String, apiKey: String, apiType: ApiType) {
+        require(ServerPresets.preset(serverId) != null) { "알 수 없는 서버입니다." }
+        val trimmedKey = apiKey.trim()
+        val encrypted = if (trimmedKey.isEmpty()) null else cipher.encrypt(trimmedKey)
+        val urlKey = if (serverId == ServerPresets.MAIN_ID) {
+            KEY_BASE_URL
+        } else {
+            serverPreferenceKey(serverId, "url")
+        }
+        val keyKey = if (serverId == ServerPresets.MAIN_ID) {
+            KEY_API_KEY_ENC
+        } else {
+            serverPreferenceKey(serverId, "key_enc")
+        }
+        prefs.edit {
+            putString(urlKey, baseUrl.trim().trimEnd('/'))
+            putString(serverPreferenceKey(serverId, "type"), apiType.name)
+            if (encrypted == null) remove(keyKey) else putString(keyKey, encrypted)
+        }
+        refresh()
+    }
+
+    fun saveServerModels(serverId: String, models: List<String>, fetchedFrom: String?) {
+        require(ServerPresets.preset(serverId) != null) { "알 수 없는 서버입니다." }
+        if (serverId == ServerPresets.MAIN_ID) {
+            saveKnownModels(models, fetchedFrom)
+            return
+        }
+        val cleaned = models.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        prefs.edit {
+            putString(serverPreferenceKey(serverId, "models"), cleaned.joinToString("\n"))
+            if (fetchedFrom != null) {
+                putLong(serverPreferenceKey(serverId, "models_at"), System.currentTimeMillis())
+                putString(serverPreferenceKey(serverId, "models_url"), fetchedFrom.trim().trimEnd('/'))
+                val qualified = cleaned.map { ServerPresets.qualify(serverId, it) }.toSet()
+                val flagged = prefs.getStringSet(KEY_UNAVAILABLE_MODELS, null).orEmpty()
+                putStringSet(
+                    KEY_UNAVAILABLE_MODELS,
+                    flagged.filter {
+                        ServerPresets.split(it).first != serverId || it in qualified
+                    }.toSet()
+                )
+            } else {
+                remove(serverPreferenceKey(serverId, "models_at"))
+                remove(serverPreferenceKey(serverId, "models_url"))
+            }
+        }
+        refresh()
+    }
+
+    fun serverModelsStale(serverId: String, maxAgeMs: Long): Boolean {
+        require(ServerPresets.preset(serverId) != null) { "알 수 없는 서버입니다." }
+        if (serverId == ServerPresets.MAIN_ID) return modelsStale(maxAgeMs)
+        val at = prefs.getLong(serverPreferenceKey(serverId, "models_at"), 0L)
+        val from = prefs.getString(serverPreferenceKey(serverId, "models_url"), null)
+        val current = readState().servers.first { it.id == serverId }.baseUrl.trim().trimEnd('/')
+        if (at == 0L || from != current) return true
+        val age = System.currentTimeMillis() - at
+        return age < 0 || age > maxAgeMs
     }
 
     fun saveConnection(baseUrl: String, apiKey: String, model: String) {
@@ -247,9 +319,14 @@ class SettingsRepository(context: Context) {
             if (fetchedFrom != null) {
                 putLong(KEY_MODELS_FETCHED_AT, System.currentTimeMillis())
                 putString(KEY_MODELS_FETCHED_URL, fetchedFrom.trim().trimEnd('/'))
-                // A fresh list from the server: models it no longer serves cannot stay flagged.
+                // A refresh only clears unavailable flags belonging to this server.
                 val flagged = prefs.getStringSet(KEY_UNAVAILABLE_MODELS, null).orEmpty()
-                putStringSet(KEY_UNAVAILABLE_MODELS, flagged.filter { it in models }.toSet())
+                putStringSet(
+                    KEY_UNAVAILABLE_MODELS,
+                    flagged.filter {
+                        ServerPresets.split(it).first != ServerPresets.MAIN_ID || it in models
+                    }.toSet()
+                )
             } else {
                 remove(KEY_MODELS_FETCHED_AT)
                 remove(KEY_MODELS_FETCHED_URL)
@@ -340,18 +417,71 @@ class SettingsRepository(context: Context) {
         return plain
     }
 
+    private fun serverPreferenceKey(serverId: String, suffix: String): String =
+        "srv_${serverId}_$suffix"
+
+    private fun readServerApiType(preset: ServerPreset): ApiType =
+        prefs.getString(serverPreferenceKey(preset.id, "type"), null)
+            ?.let { name -> ApiType.entries.firstOrNull { it.name == name } }
+            ?: preset.apiType
+
+    /** A damaged secondary blob must not delete the Keystore key shared with main. */
+    private fun readServerApiKey(serverId: String): String {
+        val preferenceKey = serverPreferenceKey(serverId, "key_enc")
+        val blob = prefs.getString(preferenceKey, null) ?: return ""
+        val plain = cipher.decrypt(blob)
+        if (plain == null) {
+            prefs.edit { remove(preferenceKey) }
+            refresh()
+            return ""
+        }
+        return plain
+    }
+
     private fun readState(): AppSettings {
         val baseUrl = prefs.getString(KEY_BASE_URL, null)?.takeIf { it.isNotBlank() }
             ?: OpenAiCompatibleClient.DEFAULT_BASE_URL
         val model = prefs.getString(KEY_MODEL, null)?.takeIf { it.isNotBlank() }
             ?: OpenAiCompatibleClient.DEFAULT_MODEL
-        // Lists saved by older versions still hold embedding / OCR / rerank models: drop
-        // them here too, but never the model the user has chosen.
-        val knownModels = prefs.getString(KEY_KNOWN_MODELS, null)
+        val (selectedServer, selectedModel) = ServerPresets.split(model)
+        // Preserve legacy filtering and suggested defaults for the main server.
+        val mainModels = prefs.getString(KEY_KNOWN_MODELS, null)
             ?.split('\n')?.filter { it.isNotBlank() }
-            ?.filter { it == model || ModelCatalog.isChatModel(it) }
+            ?.filter {
+                (selectedServer == ServerPresets.MAIN_ID && it == selectedModel) ||
+                    ModelCatalog.isChatModel(it)
+            }
             ?.takeIf { it.isNotEmpty() }
             ?: OpenAiCompatibleClient.SUGGESTED_MODELS
+        // Presence checks are deliberately cheap: startup never decrypts API keys.
+        val servers = ServerPresets.ALL.map { preset ->
+            if (preset.id == ServerPresets.MAIN_ID) {
+                ServerState(
+                    id = preset.id,
+                    name = preset.name,
+                    baseUrl = baseUrl,
+                    apiType = readServerApiType(preset),
+                    hasKey = prefs.contains(KEY_API_KEY_ENC),
+                    models = mainModels
+                )
+            } else {
+                ServerState(
+                    id = preset.id,
+                    name = preset.name,
+                    baseUrl = prefs.getString(serverPreferenceKey(preset.id, "url"), null)
+                        ?: preset.baseUrl,
+                    apiType = readServerApiType(preset),
+                    hasKey = prefs.contains(serverPreferenceKey(preset.id, "key_enc")),
+                    models = prefs.getString(serverPreferenceKey(preset.id, "models"), null)
+                        .orEmpty().split('\n').filter { it.isNotBlank() }.distinct()
+                )
+            }
+        }
+        val knownModels = mainModels + servers
+            .filter { it.id != ServerPresets.MAIN_ID && it.hasKey && it.baseUrl.isNotBlank() }
+            .flatMap { server ->
+                server.models.map { ServerPresets.qualify(server.id, it) }
+            }
         return AppSettings(
             baseUrl = baseUrl,
             // Cheap presence check: never decrypt during startup.
@@ -384,7 +514,9 @@ class SettingsRepository(context: Context) {
             remoteUrl = prefs.getString(KEY_REMOTE_URL, null).orEmpty(),
             hasRemoteSecret = prefs.contains(KEY_REMOTE_SECRET_ENC),
             remoteCwd = prefs.getString(KEY_REMOTE_CWD, null).orEmpty(),
-            remoteMode = prefs.getString(KEY_REMOTE_MODE, null)?.takeIf { it.isNotBlank() } ?: "approve"
+            remoteMode = prefs.getString(KEY_REMOTE_MODE, null)?.takeIf { it.isNotBlank() } ?: "approve",
+            servers = servers,
+            apiType = servers.first { it.id == ServerPresets.MAIN_ID }.apiType
         )
     }
 
@@ -448,9 +580,20 @@ class SettingsRepository(context: Context) {
         /** Working directory the remote agent opens. Empty = the app sends ~/goose default. */
         val remoteCwd: String = "",
         /** ACP mode id: auto / approve / smart_approve / chat. */
-        val remoteMode: String = "approve"
+        val remoteMode: String = "approve",
+        val servers: List<ServerState> = emptyList(),
+        val apiType: ApiType = ApiType.AUTO
     ) {
-        val isConfigured: Boolean get() = hasApiKey && baseUrl.isNotBlank() && model.isNotBlank()
+        val isConfigured: Boolean
+            get() {
+                if (servers.isEmpty()) {
+                    return hasApiKey && baseUrl.isNotBlank() && model.isNotBlank()
+                }
+                val (serverId, wireModel) = ServerPresets.split(model)
+                return wireModel.isNotBlank() && servers.any {
+                    it.id == serverId && it.hasKey && it.baseUrl.isNotBlank()
+                }
+            }
 
         val isRemoteConfigured: Boolean
             get() = remoteUrl.isNotBlank() && hasRemoteSecret

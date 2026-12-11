@@ -27,13 +27,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.dskapp.data.settings.ServerPresets
 
 /**
- * Row text for a model: [shown] (full or short name) plus a warning when the server listed
- * the model but it failed to answer recently.
+ * Row text for a model: provider name, full or short name, and the existing health warning.
+ * Health lookup always uses the original model key.
  */
-fun modelLabel(model: String, shown: String, unavailable: Set<String>): String =
-    if (model in unavailable) "$shown  ⚠ 최근 응답 실패" else shown
+fun modelLabel(model: String, shown: String, unavailable: Set<String>): String {
+    val label = when {
+        !model.startsWith("@") -> shown
+        shown == model -> ServerPresets.display(model)
+        else -> {
+            val serverId = ServerPresets.split(model).first
+            val serverName = ServerPresets.preset(serverId)?.name ?: serverId
+            "[$serverName] $shown"
+        }
+    }
+    return if (model in unavailable) "$label  ⚠ 최근 응답 실패" else label
+}
 
 /** Fixed height for the settings model box, so it can live inside the scrolling screen. */
 val MODEL_LIST_BOX_HEIGHT = 232.dp
@@ -59,7 +70,7 @@ fun ScrollableModelList(
     modifier: Modifier = Modifier,
     height: Dp = MODEL_LIST_BOX_HEIGHT,
     defaultLabel: String? = null,
-    labelFor: (String) -> String = { it }
+    labelFor: (String) -> String = { model -> modelLabel(model, model, emptySet()) }
 ) {
     val selectedIndex = remember(models, selected, defaultLabel) {
         val modelIndex = selected?.let { current -> models.indexOf(current) } ?: -1
@@ -115,7 +126,7 @@ fun ModelMenuItems(
     selected: String?,
     onSelect: (String?) -> Unit,
     defaultLabel: String? = null,
-    labelFor: (String) -> String = { it }
+    labelFor: (String) -> String = { model -> modelLabel(model, model, emptySet()) }
 ) {
     if (defaultLabel != null) {
         ModelRow(

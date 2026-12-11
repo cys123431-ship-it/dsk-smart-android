@@ -95,8 +95,8 @@ object ServiceLocator {
         }
 
     /**
-     * Config is read through [SettingsRepository.providerConfig] on every request, so
-     * changing the URL/key/model in Settings applies immediately.
+     * Each request resolves its server through [SettingsRepository.providerConfigFor],
+     * so changes to server settings and per-thread model choices apply immediately.
      */
     fun aiClient(context: Context): AiClient =
         aiClient ?: synchronized(this) {
@@ -104,7 +104,7 @@ object ServiceLocator {
                 val settings = settings(context)
                 OpenAiCompatibleClient(
                     client = httpClient,
-                    configProvider = { settings.providerConfig() },
+                    configProvider = { settings.providerConfigFor(it) },
                     usageRecorder = settings::recordUsage,
                     modelHealth = object : OpenAiCompatibleClient.ModelHealth {
                         override fun unavailable(model: String) = settings.markModelUnavailable(model)

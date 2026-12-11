@@ -38,15 +38,19 @@ data class TokenUsage(val promptTokens: Int, val completionTokens: Int) {
         TokenUsage(promptTokens + other.promptTokens, completionTokens + other.completionTokens)
 }
 
+/** AUTO learns a server's Responses API requirement from an HTTP rejection. */
+enum class ApiType { AUTO, CHAT, RESPONSES }
+
 /**
- * Configuration of the OpenAI-compatible endpoint. All three values are user-supplied in
- * Settings, so the app works with River (https://api.river.ai/v1) or any other
- * OpenAI-compatible server (self-hosted vLLM, Ollama, OpenRouter, ...).
+ * Configuration of one provider. [model] is its wire model ID; [modelKey] is the
+ * application-wide ID used for model health and remembered output-token limits.
  */
 data class ProviderConfig(
     val baseUrl: String,
     val apiKey: String,
-    val model: String
+    val model: String,
+    val apiType: ApiType = ApiType.AUTO,
+    val modelKey: String = model
 ) {
     val isComplete: Boolean
         get() = baseUrl.isNotBlank() && apiKey.isNotBlank() && model.isNotBlank()

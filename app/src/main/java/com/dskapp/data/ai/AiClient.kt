@@ -5,12 +5,11 @@ import kotlinx.coroutines.flow.Flow
 /**
  * The single seam between the app and whatever runs the model.
  *
- * [OpenAiCompatibleClient] targets any OpenAI-compatible /chat/completions server
- * (River AI by default: https://api.river.ai/v1). Because base URL, key and model all come
- * from user settings, moving to a relay server later only needs a new implementation bound
- * in `com.dskapp.di.ServiceLocator`.
+ * [OpenAiCompatibleClient] supports OpenAI-compatible Chat Completions and Responses APIs.
+ * Each call resolves its server, credentials and wire model ID from user settings.
  *
- * [model] overrides the Settings model for one call (per-thread model choice).
+ * The model argument overrides the default model for one call and may be a qualified
+ * application model key, such as "@freegg/gpt-6.1-sol".
  */
 interface AiClient {
 
@@ -43,10 +42,16 @@ interface AiClient {
     ): Flow<Unit>
 
     /**
-     * Reads GET /models. [ModelListing.chat] leaves out embedding / rerank / OCR / speech
-     * models the provider lists alongside chat models; empty when the server has no list.
+     * Reads GET /models using the default provider configuration.
+     * [ModelListing.chat] excludes embedding / rerank / OCR / speech models.
      */
     suspend fun listModels(): Result<ModelListing>
+
+    /**
+     * Reads GET /models for a specific server, independently of the default model.
+     * Only the base URL and API key are required; [ProviderConfig.model] may be empty.
+     */
+    suspend fun listModelsFor(config: ProviderConfig): Result<ModelListing>
 
     /**
      * HTTP client used for one-off checks (the Settings "연결 테스트") so a test against

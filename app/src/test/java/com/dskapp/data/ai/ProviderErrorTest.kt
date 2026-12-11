@@ -13,7 +13,7 @@ class ProviderErrorTest {
 
     private val client = OpenAiCompatibleClient(
         client = OkHttpClient(),
-        configProvider = { ProviderConfig(baseUrl = "https://api.example.com/v1", apiKey = "test-key", model = "m") }
+        configProvider = { _ -> ProviderConfig(baseUrl = "https://api.example.com/v1", apiKey = "test-key", model = "m") }
     )
 
     @Test

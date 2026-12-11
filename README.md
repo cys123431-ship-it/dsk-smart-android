@@ -42,6 +42,13 @@ nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4   (이미지 입력)
 
 > 다른 OpenAI 호환 서버(vLLM, Ollama, OpenRouter 등)도 Base URL만 바꾸면 그대로 동작합니다.
 
+### 서버 여러 개 동시에 (1.13.0~)
+- 설정 > AI 연결 맨 위 칩에서 **기본 서버 · Superlinked · freegg · Omni** 를 골라 서버마다 키를 따로 저장합니다.
+- 키를 넣은 모든 서버의 모델이 **한 목록**에 나오고(`[freegg] gpt-6.1-sol` 처럼 서버 이름 표시), 고른 모델의 서버로 요청이 갑니다.
+- 서버마다 방식 선택: **자동 / Chat Completions / Responses**. freegg·Omni 처럼 `POST /responses` 만 받는 서버도 됩니다.
+  자동은 Chat 으로 보내 보고 서버가 Responses 로 바꾸라고 거절하면 그대로 바꿔 다시 보냅니다.
+- agentrouter.org 는 허가된 도구만 받는 서버(401 unauthorized client)라 넣지 않았습니다.
+
 ---
 
 ## 2. 보안

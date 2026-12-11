@@ -11,7 +11,10 @@ import com.dskapp.data.ai.AiClient
 import com.dskapp.data.ai.AiMessage
 import com.dskapp.data.ai.AiResult
 import com.dskapp.data.ai.AiRole
+import com.dskapp.data.ai.ApiType
+import com.dskapp.data.ai.ModelRefresher
 import com.dskapp.data.ai.OpenAiCompatibleClient
+import com.dskapp.data.ai.ProviderConfig
 import com.dskapp.data.ai.userMessage
 import com.dskapp.data.backup.BackupService
 import com.dskapp.data.chat.ChatRepository
@@ -26,7 +29,12 @@ import com.dskapp.data.remote.PairingCode
 import com.dskapp.data.remote.PcDiscovery
 import com.dskapp.agent.AgentLevel
 import com.dskapp.ui.lock.AppLock
+import com.dskapp.data.settings.ServerPresets
+import com.dskapp.data.settings.ServerState
 import com.dskapp.data.settings.SettingsRepository
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,10 +43,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class SettingsUiState(
+    val serverId: String = ServerPresets.MAIN_ID,
     val baseUrl: String = OpenAiCompatibleClient.DEFAULT_BASE_URL,
     val apiKey: String = "",
     val model: String = OpenAiCompatibleClient.DEFAULT_MODEL,
+    val apiType: ApiType = ApiType.AUTO,
     val hasStoredKey: Boolean = false,
+    val servers: List<ServerState> = emptyList(),
     val availableModels: List<String> = OpenAiCompatibleClient.SUGGESTED_MODELS,
     /** Listed by the server but failed to answer recently; the picker marks these. */
     val unavailableModels: Set<String> = emptySet(),
@@ -105,14 +116,17 @@ class SettingsViewModel(
     /** Saved one-tap commands, edited in the "나만의 명령어" section. */
     val commands: StateFlow<List<PromptCommand>> = commandRepository.commands
 
+    private var modelRequestJob: Job? = null
+    private var connectionTestJob: Job? = null
+
     private val _uiState = MutableStateFlow(
         SettingsUiState(
             baseUrl = repository.state.value.baseUrl,
             model = repository.state.value.model,
+            apiType = repository.state.value.apiType,
             hasStoredKey = repository.state.value.hasApiKey,
-            availableModels = repository.state.value.knownModels.ifEmpty {
-                OpenAiCompatibleClient.SUGGESTED_MODELS
-            },
+            servers = repository.state.value.servers,
+            availableModels = repository.state.value.knownModels,
             customInstructions = repository.state.value.customInstructions,
             themeMode = repository.state.value.themeMode,
             fontScale = repository.state.value.fontScale,
@@ -141,6 +155,13 @@ class SettingsViewModel(
                 .collect { (settings, usage) ->
                     _uiState.update { current ->
                         current.copy(
+                            servers = settings.servers,
+                            availableModels = settings.knownModels,
+                            hasStoredKey = if (current.serverId == ServerPresets.MAIN_ID) {
+                                settings.hasApiKey
+                            } else {
+                                settings.servers.any { it.id == current.serverId && it.hasKey }
+                            },
                             unavailableModels = settings.unavailableModels,
                             themeMode = settings.themeMode,
                             fontScale = settings.fontScale,
@@ -176,36 +197,143 @@ class SettingsViewModel(
      */
     private fun verifyStoredKey() {
         if (!repository.state.value.hasApiKey) return
-        val key = repository.providerConfig().apiKey
+        val key = repository.serverConfig(ServerPresets.MAIN_ID).apiKey
         if (key.isNotEmpty()) return
         _uiState.update {
-            it.copy(
-                hasStoredKey = false,
-                message = "저장된 API 키를 읽을 수 없습니다(기기 보안 키가 바뀜). API 키를 다시 입력해 주세요."
-            )
+            if (it.serverId != ServerPresets.MAIN_ID) {
+                it
+            } else {
+                it.copy(
+                    hasStoredKey = false,
+                    message = "저장된 API 키를 읽을 수 없습니다(기기 보안 키가 바뀜). API 키를 다시 입력해 주세요."
+                )
+            }
         }
         ErrorLog.record("settings", "stored API key could not be decrypted; asked the user to re-enter it")
     }
 
+    fun selectServer(id: String) {
+        val preset = ServerPresets.preset(id) ?: return
+        val settings = repository.state.value
+        val server = settings.servers.firstOrNull { it.id == id }
+        val isMain = id == ServerPresets.MAIN_ID
+
+        cancelConnectionRequests()
+        _uiState.update {
+            it.copy(
+                serverId = id,
+                baseUrl = if (isMain) settings.baseUrl else server?.baseUrl ?: preset.baseUrl,
+                apiKey = "",
+                apiType = if (isMain) settings.apiType else server?.apiType ?: preset.apiType,
+                hasStoredKey = if (isMain) settings.hasApiKey else server?.hasKey == true,
+                servers = settings.servers,
+                availableModels = settings.knownModels,
+                isLoadingModels = false,
+                isTesting = false,
+                isSaved = false,
+                message = null
+            )
+        }
+        refreshModelsQuietly()
+    }
+
     fun onBaseUrlChange(value: String) {
-        _uiState.update { it.copy(baseUrl = value, isSaved = false) }
+        cancelConnectionRequests()
+        _uiState.update {
+            it.copy(
+                baseUrl = value,
+                isLoadingModels = false,
+                isTesting = false,
+                isSaved = false,
+                message = null
+            )
+        }
     }
 
     fun onApiKeyChange(value: String) {
-        _uiState.update { it.copy(apiKey = value, isSaved = false) }
+        cancelConnectionRequests()
+        _uiState.update {
+            it.copy(
+                apiKey = value,
+                isLoadingModels = false,
+                isTesting = false,
+                isSaved = false,
+                message = null
+            )
+        }
+    }
+
+    fun onApiTypeChange(type: ApiType) {
+        cancelConnectionRequests()
+        _uiState.update {
+            it.copy(
+                apiType = type,
+                isLoadingModels = false,
+                isTesting = false,
+                isSaved = false,
+                message = null
+            )
+        }
     }
 
     fun onModelChange(value: String) {
-        _uiState.update { it.copy(model = value, isSaved = false) }
+        connectionTestJob?.cancel()
+        connectionTestJob = null
+        _uiState.update {
+            it.copy(
+                model = value,
+                isTesting = false,
+                isSaved = false,
+                message = null
+            )
+        }
     }
 
-    /** The stored API key if [baseUrl] points at the server it was saved for, else null. */
-    private fun storedKeyFor(baseUrl: String): String? =
-        if (sameServer(baseUrl, repository.state.value.baseUrl)) {
-            repository.providerConfig().apiKey.takeIf { it.isNotBlank() }
+    private fun cancelConnectionRequests() {
+        modelRequestJob?.cancel()
+        modelRequestJob = null
+        connectionTestJob?.cancel()
+        connectionTestJob = null
+    }
+
+    private fun storedBaseUrlFor(serverId: String): String {
+        val settings = repository.state.value
+        return if (serverId == ServerPresets.MAIN_ID) {
+            settings.baseUrl
+        } else {
+            settings.servers.firstOrNull { it.id == serverId }?.baseUrl
+                ?: ServerPresets.preset(serverId)?.baseUrl.orEmpty()
+        }
+    }
+
+    /** Reuse only this provider's key, and only when the host still matches. */
+    private fun storedKeyFor(serverId: String, baseUrl: String): String? =
+        if (sameServer(baseUrl, storedBaseUrlFor(serverId))) {
+            repository.serverConfig(serverId).apiKey.takeIf { it.isNotBlank() }
         } else {
             null
         }
+
+    private fun modelForServer(serverId: String, modelKey: String): String {
+        val (selectedServerId, model) = ServerPresets.split(modelKey)
+        return if (selectedServerId == serverId) model else ""
+    }
+
+    private fun modelsForServer(serverId: String): List<String> {
+        val settings = repository.state.value
+        val server = settings.servers.firstOrNull { it.id == serverId }
+        if (server != null) return server.models
+        if (serverId != ServerPresets.MAIN_ID) return emptyList()
+
+        // Support legacy settings that do not yet expose server states.
+        return settings.knownModels.mapNotNull { modelKey ->
+            val (id, model) = ServerPresets.split(modelKey)
+            model.takeIf { id == ServerPresets.MAIN_ID && it.isNotBlank() }
+        }
+    }
+
+    private fun redactApiKey(text: String, apiKey: String): String =
+        if (apiKey.isBlank()) text else text.replace(apiKey, "[API 키 숨김]")
 
     private fun sameServer(a: String, b: String): Boolean {
         val hostA = hostOf(a) ?: return false
@@ -240,26 +368,38 @@ class SettingsViewModel(
             }
         }
 
-        // Keep the previously stored key when the field is left blank on edit - but only for
-        // the same server. The field says "저장됨 (바꿀 때만 입력)", so a user who points the app
-        // at another provider would otherwise send the old provider's key to the new one.
-        val effectiveKey = apiKey.ifBlank { storedKeyFor(baseUrl) }
+        // An empty field preserves only the edited provider's key for the same host.
+        val effectiveKey = apiKey.ifBlank { storedKeyFor(state.serverId, baseUrl) }
         if (effectiveKey.isNullOrBlank()) {
             _uiState.update { it.copy(message = NEW_SERVER_NEEDS_KEY) }
             return
         }
-        val serverChanged = !sameServer(baseUrl, repository.state.value.baseUrl)
-        repository.saveConnection(baseUrl, effectiveKey, model)
+
+        val serverChanged = !sameServer(baseUrl, storedBaseUrlFor(state.serverId))
+        cancelConnectionRequests()
+        repository.saveServer(state.serverId, baseUrl, effectiveKey, state.apiType)
+        repository.saveModel(model)
         if (serverChanged) {
-            // The old server's model list says nothing about the new one.
-            repository.saveKnownModels(listOf(model))
+            // Never store another provider's qualified selection in this server's cache.
+            val localModel = modelForServer(state.serverId, model)
+            repository.saveServerModels(
+                serverId = state.serverId,
+                models = if (localModel.isBlank()) emptyList() else listOf(localModel),
+                fetchedFrom = null
+            )
         }
+
         _uiState.update {
             it.copy(
+                baseUrl = storedBaseUrlFor(state.serverId),
+                model = model,
                 apiKey = "",
                 hasStoredKey = true,
+                servers = repository.state.value.servers,
+                isLoadingModels = false,
+                isTesting = false,
                 isSaved = true,
-                availableModels = if (serverChanged) listOf(model) else it.availableModels,
+                availableModels = repository.state.value.knownModels,
                 message = if (serverChanged) {
                     "저장했습니다. 다른 서버로 바꿨으니 모델 목록을 눌러 새 서버의 모델을 불러오세요."
                 } else {
@@ -274,63 +414,162 @@ class SettingsViewModel(
      * so a model the provider dropped or added shows up without pressing a button.
      */
     private fun refreshModelsQuietly() {
-        viewModelScope.launch {
-            val missing = runCatching {
-                com.dskapp.di.ServiceLocator.modelRefresher(appContext)
-                    .refreshIfStale(com.dskapp.data.ai.ModelRefresher.ON_PICKER_MAX_AGE_MS)
-            }.getOrNull()
-            _uiState.update { state ->
-                // Leave a list the user is looking at for another server alone.
-                if (!sameServer(state.baseUrl, repository.state.value.baseUrl)) return@update state
-                state.copy(
-                    availableModels = repository.state.value.knownModels,
-                    message = missing?.let { com.dskapp.data.ai.ModelRefresher.missingMessage(it) } ?: state.message
-                )
+        val state = _uiState.value
+        if (state.isLoadingModels) return
+        if (!repository.serverModelsStale(state.serverId, ModelRefresher.ON_PICKER_MAX_AGE_MS)) return
+
+        val baseUrl = state.baseUrl.trim()
+        if (baseUrl.isBlank()) return
+        val effectiveKey = state.apiKey.trim().ifBlank {
+            storedKeyFor(state.serverId, baseUrl)
+        }
+        if (effectiveKey.isNullOrBlank()) return
+
+        val cfg = ProviderConfig(
+            baseUrl = baseUrl,
+            apiKey = effectiveKey,
+            model = "",
+            apiType = state.apiType
+        )
+
+        modelRequestJob?.cancel()
+        modelRequestJob = viewModelScope.launch {
+            val result = aiClient.listModelsFor(cfg)
+            currentCoroutineContext().ensureActive()
+            result.onSuccess { listing ->
+                val current = _uiState.value
+                val currentModel = modelForServer(state.serverId, current.model.trim())
+                val models = if (state.serverId == ServerPresets.MAIN_ID) {
+                    ModelRefresher.keep(listing, currentModel)
+                } else {
+                    listing.chat
+                }
+
+                if (models.isNotEmpty()) {
+                    repository.saveServerModels(
+                        serverId = state.serverId,
+                        models = models,
+                        fetchedFrom = baseUrl
+                    )
+                }
+
+                val missing = currentModel.isNotBlank() &&
+                    listing.all.isNotEmpty() &&
+                    currentModel !in listing.all
+                val missingMessage = if (missing) {
+                    "지금 모델 '${ServerPresets.display(current.model.trim())}'은(는) 목록에 없습니다 - " +
+                        "다른 모델을 골라 저장해 주세요."
+                } else {
+                    null
+                }
+
+                _uiState.update {
+                    it.copy(
+                        servers = repository.state.value.servers,
+                        availableModels = repository.state.value.knownModels,
+                        message = missingMessage?.let { message ->
+                            redactApiKey(message, effectiveKey)
+                        } ?: it.message
+                    )
+                }
             }
         }
     }
 
     /** Calls GET /models so the user can pick a model without leaving the app. */
     fun loadModels() {
-        viewModelScope.launch {
-            _uiState.update { it.copy(isLoadingModels = true, message = null) }
-            val result = aiClient.listModels()
-            _uiState.update { state ->
-                result.fold(
-                    onSuccess = { listing ->
-                        val current = state.model.trim()
-                        // Only chat models: embedding / rerank / OCR / speech models cannot
-                        // answer a chat and only made the list longer.
-                        val models = com.dskapp.data.ai.ModelRefresher.keep(listing, current)
-                        // Remember the served list so the picker is populated offline too.
-                        if (models.isNotEmpty()) {
-                            repository.saveKnownModels(models, fetchedFrom = repository.state.value.baseUrl)
-                        }
-                        val hidden = listing.all.size - models.size
-                        val counted = "채팅용 모델 ${models.size}개를 불러왔습니다" +
-                            (if (hidden > 0) " (임베딩·OCR 등 채팅용이 아닌 $hidden 개는 숨김)" else "")
-                        state.copy(
-                            isLoadingModels = false,
-                            availableModels = if (models.isEmpty()) state.availableModels else models,
-                            message = when {
-                                listing.all.isEmpty() -> "서버가 모델 목록을 제공하지 않습니다."
-                                // Providers drop models without notice; say so instead of a
-                                // cheerful count while the selected model no longer exists.
-                                current.isNotEmpty() && current !in listing.all ->
-                                    "$counted. 지금 모델 '$current'은(는) 목록에 없습니다 - " +
-                                        "다른 모델을 골라 저장해 주세요."
-                                else -> "$counted."
-                            }
-                        )
-                    },
-                    onFailure = { error ->
-                        state.copy(
-                            isLoadingModels = false,
-                            message = error.message ?: "모델 목록을 불러오지 못했습니다."
-                        )
+        val state = _uiState.value
+        if (state.isLoadingModels) return
+
+        val baseUrl = state.baseUrl.trim()
+        if (baseUrl.isBlank()) {
+            _uiState.update { it.copy(message = "서버 주소를 입력해 주세요.") }
+            return
+        }
+
+        val effectiveKey = state.apiKey.trim().ifBlank {
+            storedKeyFor(state.serverId, baseUrl)
+        }
+        if (effectiveKey.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    message = if (state.hasStoredKey) {
+                        NEW_SERVER_NEEDS_KEY
+                    } else {
+                        "API 키를 입력해 주세요."
                     }
                 )
             }
+            return
+        }
+
+        val cfg = ProviderConfig(
+            baseUrl = baseUrl,
+            apiKey = effectiveKey,
+            model = "",
+            apiType = state.apiType
+        )
+
+        modelRequestJob?.cancel()
+        _uiState.update { it.copy(isLoadingModels = true, message = null) }
+        modelRequestJob = viewModelScope.launch {
+            val result = aiClient.listModelsFor(cfg)
+            currentCoroutineContext().ensureActive()
+            result.fold(
+                onSuccess = { listing ->
+                    val current = _uiState.value
+                    val currentModel = modelForServer(state.serverId, current.model.trim())
+
+                    // Keep only this server's unqualified model IDs in its cache.
+                    val models = if (state.serverId == ServerPresets.MAIN_ID) {
+                        ModelRefresher.keep(listing, currentModel)
+                    } else {
+                        listing.chat
+                    }
+                    if (models.isNotEmpty()) {
+                        repository.saveServerModels(
+                            serverId = state.serverId,
+                            models = models,
+                            fetchedFrom = baseUrl
+                        )
+                    }
+
+                    val hidden = listing.all.size - models.size
+                    val counted = "채팅용 모델 ${models.size}개를 불러왔습니다" +
+                        (if (hidden > 0) " (임베딩·OCR 등 채팅용이 아닌 $hidden 개는 숨김)" else "")
+                    val message = when {
+                        listing.all.isEmpty() -> "서버가 모델 목록을 제공하지 않습니다."
+                        currentModel.isNotEmpty() && currentModel !in listing.all ->
+                            "$counted. 지금 모델 '${ServerPresets.display(current.model.trim())}'은(는) 목록에 없습니다 - " +
+                                "다른 모델을 골라 저장해 주세요."
+                        else -> "$counted."
+                    }
+
+                    // A server whose key is not saved yet is left out of the combined list;
+                    // show what was just loaded so a model can be picked before "저장".
+                    val combined = repository.state.value.knownModels.let { known ->
+                        if (state.serverId == ServerPresets.MAIN_ID) known
+                        else (known + models.map { ServerPresets.qualify(state.serverId, it) }).distinct()
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isLoadingModels = false,
+                            servers = repository.state.value.servers,
+                            availableModels = combined,
+                            message = redactApiKey(message, effectiveKey)
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val message = error.message ?: "모델 목록을 불러오지 못했습니다."
+                    _uiState.update {
+                        it.copy(
+                            isLoadingModels = false,
+                            message = redactApiKey(message, effectiveKey)
+                        )
+                    }
+                }
+            )
         }
     }
 
@@ -346,30 +585,47 @@ class SettingsViewModel(
     fun testConnection() {
         val state = _uiState.value
         if (state.isTesting) return
-        if (state.baseUrl.isBlank() || state.model.isBlank()) {
+
+        val baseUrl = state.baseUrl.trim()
+        if (baseUrl.isBlank()) {
             _uiState.update { it.copy(message = "서버 주소와 모델을 먼저 입력해 주세요.") }
             return
         }
-        viewModelScope.launch {
-            _uiState.update { it.copy(isTesting = true, message = "연결 테스트 중…") }
 
-            // Use what is typed on screen; an empty key field means "keep the stored key",
-            // which is only allowed for the server that key was saved for.
-            val typedKey = state.apiKey.trim()
-            val effectiveKey = typedKey.ifBlank { storedKeyFor(state.baseUrl) }
-            if (effectiveKey.isNullOrBlank()) {
-                _uiState.update { it.copy(isTesting = false, message = NEW_SERVER_NEEDS_KEY) }
-                return@launch
-            }
+        val (selectedServerId, selectedModel) = ServerPresets.split(state.model.trim())
+        val testModel = if (selectedServerId == state.serverId) {
+            selectedModel
+        } else {
+            modelsForServer(state.serverId).firstOrNull()?.trim().orEmpty()
+        }
+        if (testModel.isBlank()) {
+            _uiState.update { it.copy(message = "먼저 '모델 목록'을 눌러 주세요.") }
+            return
+        }
+
+        // A test must never borrow the selected model's key from another provider.
+        val effectiveKey = state.apiKey.trim().ifBlank {
+            storedKeyFor(state.serverId, baseUrl)
+        }
+        if (effectiveKey.isNullOrBlank()) {
+            _uiState.update { it.copy(message = NEW_SERVER_NEEDS_KEY) }
+            return
+        }
+
+        val cfg = ProviderConfig(
+            baseUrl = baseUrl,
+            apiKey = effectiveKey,
+            model = testModel,
+            apiType = state.apiType,
+            modelKey = ServerPresets.qualify(state.serverId, testModel)
+        )
+
+        connectionTestJob?.cancel()
+        _uiState.update { it.copy(isTesting = true, message = "연결 테스트 중…") }
+        connectionTestJob = viewModelScope.launch {
             val testClient = OpenAiCompatibleClient(
                 client = aiClient.testHttpClient(),
-                configProvider = {
-                    com.dskapp.data.ai.ProviderConfig(
-                        baseUrl = state.baseUrl.trim(),
-                        apiKey = effectiveKey,
-                        model = state.model.trim()
-                    )
-                }
+                configProvider = { _ -> cfg }
             )
 
             val startedAt = System.currentTimeMillis()
@@ -378,34 +634,40 @@ class SettingsViewModel(
                 messages = listOf(
                     AiMessage(role = AiRole.USER, text = "연결 확인. '연결 성공'이라고만 답하세요.")
                 ),
-                // Reasoning models burn the budget on thinking first: 16 tokens was always
-                // empty for DeepSeek / Kimi / GLM and showed up as a failed test.
+                // Leave enough room for reasoning models' hidden thinking.
                 maxTokens = 512
             )
+            currentCoroutineContext().ensureActive()
             val elapsed = System.currentTimeMillis() - startedAt
+
+            val message = when (result) {
+                is AiResult.Success -> {
+                    val usage = result.usage
+                    buildString {
+                        append("연결 성공 (").append(elapsed).append("ms)")
+                        append(" · 모델 ").append(ServerPresets.display(cfg.modelKey))
+                        if (usage != null) {
+                            append(" · 토큰 ").append(usage.promptTokens).append('+')
+                                .append(usage.completionTokens)
+                        }
+                        val preview = redactApiKey(result.text, effectiveKey)
+                            .replace('\n', ' ')
+                            .trim()
+                            .take(40)
+                        if (preview.isNotEmpty()) append(" · \"").append(preview).append('"')
+                    }
+                }
+                is AiResult.Failure -> {
+                    // Do not log server error bodies, which may echo credentials.
+                    ErrorLog.record("test", "connection test failed")
+                    "연결 실패: " + result.error.userMessage
+                }
+            }
 
             _uiState.update {
                 it.copy(
                     isTesting = false,
-                    message = when (result) {
-                        is AiResult.Success -> {
-                            val usage = result.usage
-                            buildString {
-                                append("연결 성공 (").append(elapsed).append("ms)")
-                                append(" · 모델 ").append(state.model.trim())
-                                if (usage != null) {
-                                    append(" · 토큰 ").append(usage.promptTokens).append('+')
-                                        .append(usage.completionTokens)
-                                }
-                                val preview = result.text.replace('\n', ' ').trim().take(40)
-                                if (preview.isNotEmpty()) append(" · \"").append(preview).append('"')
-                            }
-                        }
-                        is AiResult.Failure -> {
-                            ErrorLog.record("test", "connection test failed: ${result.error}")
-                            "연결 실패: " + result.error.userMessage
-                        }
-                    }
+                    message = redactApiKey(message, effectiveKey)
                 )
             }
         }
