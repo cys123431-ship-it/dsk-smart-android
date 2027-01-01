@@ -34,7 +34,13 @@ enum class EffortChoice(val id: String, val label: String, val effort: Reasoning
 }
 
 /** Per-call settings that are not part of the conversation itself. */
-data class RequestOptions(val effort: EffortChoice = EffortChoice.SERVER_DEFAULT)
+data class RequestOptions(
+    val effort: EffortChoice = EffortChoice.SERVER_DEFAULT,
+    /** What the call is for, as shown in the usage statistics. */
+    val feature: String = "대화",
+    /** False when this exact model was asked for, e.g. in a comparison or a test. */
+    val allowFallback: Boolean = true
+)
 
 /** Learned per model. [supported] is null while the server has never told its list. */
 data class EffortSupport(

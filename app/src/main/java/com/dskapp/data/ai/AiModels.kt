@@ -71,10 +71,14 @@ data class ProviderConfig(
     val apiType: ApiType = ApiType.AUTO,
     val modelKey: String = model,
     /** JSON fields the user adds to every request of this server. */
-    val extraParams: JsonObject? = null
+    val extraParams: JsonObject? = null,
+    val needsKey: Boolean = true
 ) {
+    val isReachable: Boolean
+        get() = baseUrl.isNotBlank() && (apiKey.isNotBlank() || !needsKey)
+
     val isComplete: Boolean
-        get() = baseUrl.isNotBlank() && apiKey.isNotBlank() && model.isNotBlank()
+        get() = isReachable && model.isNotBlank()
 
     /** Joins base URL and endpoint path without producing a double slash. */
     fun endpoint(path: String): String =
@@ -96,6 +100,9 @@ sealed interface AiError {
      */
     data class ModelUnavailable(val model: String, val serverSide: Boolean = false) : AiError
     data class Unexpected(val message: String) : AiError
+
+    /** The monthly limit the user set is reached and they asked to stop there. */
+    data class OverBudget(val spentUsd: Double, val limitUsd: Double) : AiError
 }
 
 val AiError.userMessage: String
@@ -119,5 +126,10 @@ val AiError.userMessage: String
             "모델 '${model.ifBlank { "선택한 모델" }}'을(를) 이 AI 서버에서 쓸 수 없습니다 " +
                 "(제공업체 목록에서 빠졌을 수 있습니다). 설정 > 모델 목록을 눌러 다른 모델을 골라 주세요."
         }
+        is AiError.OverBudget -> String.format(
+            java.util.Locale.US,
+            "이번 달 비용이 정해 둔 한도를 넘어 보내지 않았습니다 ($%.2f / $%.2f). 설정 > 비용과 통계에서 한도를 바꿀 수 있습니다.",
+            spentUsd, limitUsd
+        )
         is AiError.Unexpected -> "처리 중 문제가 발생했습니다: $message"
     }

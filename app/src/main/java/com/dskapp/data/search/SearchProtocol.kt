@@ -16,7 +16,7 @@ object SearchProtocol {
     const val MAX_QUERIES = 2
 
     /** Search rounds per answer; after the last one the model must answer with what it has. */
-    const val MAX_ROUNDS = 2
+    const val MAX_ROUNDS = 3
 
     private const val OPEN = "<search>"
     private const val MAX_QUERY_CHARS = 120
@@ -100,7 +100,7 @@ object SearchProtocol {
         if (finalRound) {
             append(" 더 이상 검색할 수 없으니 지금 답하세요.")
         } else {
-            append(" 자료가 부족할 때만 한 번 더 검색할 수 있습니다.")
+            append(" 자료가 부족할 때만 다른 검색어로 다시 검색할 수 있습니다.")
         }
     }
 }

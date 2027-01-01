@@ -4,6 +4,9 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import com.dskapp.data.ai.AnswerRequest
 import com.dskapp.data.ai.AnswerSession
+import com.dskapp.data.chat.ConversationOptions
+import com.dskapp.data.tools.ToolContext
+import com.dskapp.data.tools.ToolProtocol
 import com.dskapp.data.ai.EffortChoice
 import com.dskapp.data.ai.RequestOptions
 import com.dskapp.data.ai.StopReason
@@ -23,7 +26,8 @@ import com.dskapp.data.search.SearchProtocol
 import com.dskapp.di.ServiceLocator
 import com.dskapp.ui.chat.ChatViewModel
 
-data class RunOutcome(val conversationId: Long, val answer: String)
+/** [conditionMet] is false when the task's own condition did not apply; then nothing was stored. */
+data class RunOutcome(val conversationId: Long, val answer: String, val conditionMet: Boolean = true)
 
 /**
  * Runs one scheduled task without any UI: the request and the answer are stored in the
@@ -33,7 +37,10 @@ object ScheduledTaskRunner {
 
     private const val MAX_LINKS = 3
 
-    suspend fun run(context: Context, taskId: String): Result<RunOutcome> = runCatching {
+    private const val NOT_MET = "[조건에 맞지 않음]"
+
+    /** With [keepFailure] false a failed try leaves no trace in the thread, because another one follows. */
+    suspend fun run(context: Context, taskId: String, keepFailure: Boolean = true): Result<RunOutcome> = runCatching {
         val appContext = context.applicationContext
         val schedule = ScheduleRepository.get(appContext)
         val task = schedule.get(taskId) ?: error("예약 작업을 찾을 수 없습니다.")
@@ -63,7 +70,7 @@ object ScheduledTaskRunner {
         }
 
         val links = readLinks(appContext, task.prompt)
-        chats.appendMessage(
+        val question = chats.appendMessage(
             conversationId = conversationId,
             role = ChatViewModel.ROLE_USER,
             content = task.prompt,
@@ -72,14 +79,27 @@ object ScheduledTaskRunner {
 
         val requestText = buildString {
             append(task.prompt)
+            if (task.condition.isNotBlank()) {
+                append("\n\n먼저 이 조건을 확인하세요: ").append(task.condition)
+                append("\n조건에 맞지 않으면 다른 말 없이 ").append(NOT_MET).append(" 만 답하세요. 맞으면 이 표시 없이 위 요청에 답하세요.")
+            }
             links.forEach { link ->
                 append("\n\n### 첨부 파일: ").append(link.displayName).append('\n')
                 append(Prompts.fenced(AttachmentStore.readText(link)))
             }
         }
         val searchEnabled = settings.state.value.webSearch
+        val options = ConversationOptions.decode(existing?.options)
+        val askedModel = task.model ?: existing?.model ?: settings.state.value.model
+        // Nobody can answer a question now, so only tools that need none may run.
+        val tools = if (!options.useTools) null else ServiceLocator.unattendedTools(
+            appContext,
+            ServiceLocator.appTools(appContext).tools(ToolContext(conversationId, askedModel), forJob = true),
+            options.mcpServers
+        ).takeIf { it.specs.isNotEmpty() }
         val system = buildString {
             append(Prompts.SYSTEM)
+            if (tools != null) append("\n\n").append(ToolProtocol.instructions(tools.specs))
             val custom = settings.state.value.customInstructions
             if (custom.isNotBlank()) append("\n\n").append(Prompts.CUSTOM_INSTRUCTIONS_HEADER).append('\n').append(custom)
             if (searchEnabled) append("\n\n").append(SearchProtocol.instructions(SearchProtocol.todayInKorea()))
@@ -91,6 +111,7 @@ object ScheduledTaskRunner {
         val current = settings.state.value
         val session = AnswerSession(
             ai = ServiceLocator.aiClient(appContext),
+            callTools = { calls, finalRound -> tools?.run(calls, finalRound).orEmpty() },
             search = { queries, finalRound ->
                 val report = ServiceLocator.webSearch(appContext).run(queries)
                 val results = SearchProtocol.resultsMessage(report, finalRound)
@@ -107,14 +128,18 @@ object ScheduledTaskRunner {
                     messages = listOf(AiMessage(AiRole.USER, requestText)),
                     model = task.model ?: existing?.model,
                     maxTokens = current.outputTokens(null),
-                    options = RequestOptions(EffortChoice.fromId(task.effort) ?: current.effort),
+                    options = RequestOptions(EffortChoice.fromId(task.effort) ?: current.effort, feature = "예약 작업", allowFallback = !ServiceLocator.appTools(appContext).isConfidential(conversationId)),
+                    tools = tools?.specs.orEmpty(),
                     autoContinue = current.autoContinue,
                     searchEnabled = searchEnabled
                 )
             )
         } catch (e: Throwable) {
             // Cancelled or broken: no message will ever point at these files.
-            withContext(NonCancellable) { AttachmentStore.deleteAll(searchFiles) }
+            withContext(NonCancellable) {
+                AttachmentStore.deleteAll(searchFiles)
+                if (!keepFailure) chats.truncateFrom(conversationId, question)
+            }
             throw e
         }
 
@@ -122,6 +147,10 @@ object ScheduledTaskRunner {
         if (failure != null) {
             AttachmentStore.deleteAll(searchFiles)
             val message = failureText(failure, task.model)
+            if (!keepFailure) {
+                chats.truncateFrom(conversationId, question)
+                error(message)
+            }
             chats.appendMessage(
                 conversationId = conversationId,
                 role = ChatViewModel.ROLE_ASSISTANT,
@@ -131,19 +160,28 @@ object ScheduledTaskRunner {
             error(message)
         }
 
+        if (task.condition.isNotBlank() && NOT_MET in result.text.take(60)) {
+            AttachmentStore.deleteAll(searchFiles)
+            chats.truncateFrom(conversationId, question)
+            return@runCatching RunOutcome(conversationId, "", conditionMet = false)
+        }
+
         val answer = result.text.trim().ifEmpty { "응답이 비어 있습니다." }
         val report = result.report
         val usage = result.usage
+        val asked = task.model ?: existing?.model ?: current.model
+        val answeredBy = report?.answeredBy ?: asked
         chats.appendMessage(
             conversationId = conversationId,
             role = ChatViewModel.ROLE_ASSISTANT,
             content = answer,
-            attachmentsJson = AttachmentCodec.encode(searchFiles),
+            attachmentsJson = AttachmentCodec.encode(searchFiles + tools?.attachments.orEmpty()),
             promptTokens = usage?.promptTokens,
             completionTokens = usage?.completionTokens,
             reasoning = result.reasoning,
             meta = AnswerMeta(
-                model = task.model ?: existing?.model ?: current.model,
+                model = answeredBy,
+                insteadOf = asked.takeIf { it != answeredBy },
                 effortSent = report?.sentEffort?.wire,
                 effortConfirmed = report?.confirmedEffort,
                 maxTokens = report?.maxTokens ?: 0,
@@ -155,7 +193,7 @@ object ScheduledTaskRunner {
                 providerReason = report?.providerReason,
                 continues = result.continues,
                 costUsd = usage?.let {
-                    current.costUsd(it.promptTokens.toLong(), it.completionTokens.toLong())
+                    settings.costOf(answeredBy, it.promptTokens.toLong(), it.completionTokens.toLong())
                 },
                 receivedChars = report?.receivedChars ?: 0,
                 storedChars = answer.length

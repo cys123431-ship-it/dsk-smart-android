@@ -16,12 +16,23 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
-data class BackupResult(val conversations: Int, val messages: Int, val files: Int)
+data class BackupResult(
+    val conversations: Int,
+    val messages: Int,
+    val files: Int,
+    /** What else the backup holds; the caller asks before applying it. */
+    val settings: Map<String, String> = emptyMap(),
+    val commands: List<BackupCommand> = emptyList()
+)
 
 class BackupService(private val context: Context, private val repository: ChatRepository) {
 
     /** Writes `backup.json` (first entry) plus every referenced attachment into [output]. */
-    suspend fun export(output: OutputStream): BackupResult = withContext(Dispatchers.IO) {
+    suspend fun export(
+        output: OutputStream,
+        settings: Map<String, String> = emptyMap(),
+        commands: List<BackupCommand> = emptyList()
+    ): BackupResult = withContext(Dispatchers.IO) {
         val conversations = repository.allConversations()
         val modelConversations = ArrayList<BackupConversation>(conversations.size)
         // Distinct files, keyed by entry name: attachment names are already unique UUIDs,
@@ -56,7 +67,9 @@ class BackupService(private val context: Context, private val repository: ChatRe
                     attachments = backupAttachments,
                     reasoning = message.reasoning,
                     isBookmarked = message.isBookmarked,
-                    meta = message.meta
+                    meta = message.meta,
+                    isPinned = message.isPinned,
+                    isExcluded = message.isExcluded
                 )
             }
             messageCount += backupMessages.size
@@ -67,13 +80,16 @@ class BackupService(private val context: Context, private val repository: ChatRe
                 isPinned = conversation.isPinned,
                 model = conversation.model,
                 options = conversation.options,
+                folder = conversation.folder,
                 messages = backupMessages
             )
         }
 
         val backupFile = BackupFile(
             exportedAt = System.currentTimeMillis(),
-            conversations = modelConversations
+            conversations = modelConversations,
+            settings = settings,
+            commands = commands
         )
 
         val zip = ZipOutputStream(output)
@@ -131,8 +147,10 @@ class BackupService(private val context: Context, private val repository: ChatRe
             val backup = BackupCodec.decode(text)
             var conversationCount = 0
             var messageCount = 0
-            var restoredFiles = 0
+            val restoredFiles = mutableListOf<File>()
+            val threads = mutableListOf<Pair<ConversationEntity, List<MessageEntity>>>()
 
+            try {
             for (conversation in backup.conversations) {
                 val messages = conversation.messages.map { message ->
                     val attachments = message.attachments.mapNotNull { attachment ->
@@ -142,8 +160,8 @@ class BackupService(private val context: Context, private val repository: ChatRe
                             context,
                             staged.extension.ifBlank { "bin" }
                         )
+                        restoredFiles += target
                         staged.copyTo(target, overwrite = true)
-                        restoredFiles++
                         Attachment(
                             kind = attachment.kind,
                             localPath = target.absolutePath,
@@ -164,29 +182,37 @@ class BackupService(private val context: Context, private val repository: ChatRe
                         completionTokens = message.completionTokens,
                         reasoning = message.reasoning,
                         isBookmarked = message.isBookmarked,
-                        meta = message.meta
+                        meta = message.meta,
+                        isPinned = message.isPinned,
+                        isExcluded = message.isExcluded
                     )
                 }
-                repository.insertRestored(
-                    conversation = ConversationEntity(
+                threads += ConversationEntity(
                         id = 0L,
                         title = conversation.title,
                         createdAt = conversation.createdAt,
                         updatedAt = conversation.updatedAt,
                         isPinned = conversation.isPinned,
                         model = conversation.model,
-                        options = conversation.options
-                    ),
-                    messages = messages
-                )
+                        options = conversation.options,
+                        folder = conversation.folder
+                    ) to messages
                 conversationCount++
                 messageCount += messages.size
+            }
+                repository.insertRestored(threads)
+            } catch (e: Throwable) {
+                // No message points to them.
+                restoredFiles.forEach { it.delete() }
+                throw e
             }
 
             BackupResult(
                 conversations = conversationCount,
                 messages = messageCount,
-                files = restoredFiles
+                files = restoredFiles.size,
+                settings = backup.settings,
+                commands = backup.commands
             )
         } finally {
             // Staged bytes are throwaway copies; remove them even when the import fails midway.

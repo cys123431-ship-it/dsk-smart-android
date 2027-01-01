@@ -1,6 +1,7 @@
 package com.dskapp.ui.chat
 
 import com.dskapp.data.ai.EffortChoice
+import com.dskapp.data.ai.SendEstimate
 import com.dskapp.data.chat.AnswerMeta
 import com.dskapp.data.chat.Attachment
 import com.dskapp.data.chat.ConversationOptions
@@ -20,6 +21,9 @@ data class ChatMessage(
     val isBookmarked: Boolean = false,
     /** Shown instead of "생각하는 중…" while the answer waits on something (web search). */
     val status: String? = null,
+    val isPinned: Boolean = false,
+    /** Shown but not sent to the model. */
+    val isExcluded: Boolean = false,
     /** How the answer ended, its time and cost; null for user turns and older answers. */
     val meta: AnswerMeta? = null
 ) {
@@ -27,6 +31,17 @@ data class ChatMessage(
     val isExportable: Boolean
         get() = !isUser && !isError && content.isNotBlank()
 }
+
+/** What a model wants to do, as shown before it may. */
+data class ToolRequest(
+    val title: String,
+    val source: String,
+    val args: String,
+    val effect: String?,
+    val canAllowAlways: Boolean
+)
+
+enum class ToolDecision { NO, ONCE, THIS_ANSWER, ALWAYS }
 
 /** Everything the chat screen needs to render. */
 data class ChatUiState(
@@ -51,7 +66,11 @@ data class ChatUiState(
     /** Request settings of this thread; unset fields follow the app defaults below. */
     val options: ConversationOptions = ConversationOptions(),
     val defaultEffort: EffortChoice = EffortChoice.SERVER_DEFAULT,
-    val defaultMaxOutputTokens: Int = 0
+    val defaultMaxOutputTokens: Int = 0,
+    /** Rough size, time and cost of the message being written. */
+    val estimate: SendEstimate? = null,
+    /** A tool is waiting for the user's yes or no. */
+    val toolRequest: ToolRequest? = null
 ) {
     val canSend: Boolean
         get() = !isSending && !isImporting && (input.isNotBlank() || pendingAttachments.isNotEmpty())

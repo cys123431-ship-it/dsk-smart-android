@@ -3,6 +3,8 @@ package com.dskapp.data.image
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Matrix
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
@@ -78,7 +80,14 @@ object ImageProcessor {
                     decoded
                 }
 
-                val scaled = scaleDown(oriented)
+                val small = scaleDown(oriented)
+                // JPEG has no transparency: without a white ground dark text on it would turn black on black.
+                val scaled = if (!small.hasAlpha()) small else {
+                    Bitmap.createBitmap(small.width, small.height, Bitmap.Config.ARGB_8888).also { ground ->
+                        Canvas(ground).apply { drawColor(Color.WHITE); drawBitmap(small, 0f, 0f, null) }
+                        small.recycle()
+                    }
+                }
                 ByteArrayOutputStream().use { out ->
                     scaled.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
                     scaled.recycle()

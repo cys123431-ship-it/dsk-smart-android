@@ -6,4 +6,6 @@
     <cache-path name="camera" path="camera/" />
     <!-- Imported attachments (photos, text files) live in files/attachments -->
     <files-path name="attachments" path="attachments/" />
+    <!-- Files the app made, listed in the library -->
+    <files-path name="library" path="library/" />
 </paths>

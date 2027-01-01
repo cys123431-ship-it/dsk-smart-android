@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.mapLatest
 import kotlinx.coroutines.flow.stateIn
 
 /** One search hit: the thread plus the matching message snippet (null when the title matched). */
@@ -37,10 +38,10 @@ class SearchViewModel(
     private val _query = MutableStateFlow("")
     val query: StateFlow<String> = _query.asStateFlow()
 
-    val results: StateFlow<List<ConversationEntity>> = _query
+    val results: StateFlow<List<SearchResult>> = _query
         .debounce(DEBOUNCE_MS)
         .distinctUntilChanged()
-        .flatMapLatest { repository.search(it) }
+        .flatMapLatest { query -> repository.search(query).mapLatest { found -> found.map { SearchResult(it, repository.snippet(it.id, query)) } } }
         .stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),

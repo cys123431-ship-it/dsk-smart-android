@@ -4,8 +4,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.pdf.PdfRenderer
+import android.graphics.pdf.PdfRendererPreV
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.ext.SdkExtensions
 import androidx.annotation.RequiresApi
 import com.dskapp.data.chat.Attachment
 import kotlinx.coroutines.Dispatchers
@@ -19,8 +22,8 @@ import java.io.ByteArrayOutputStream
  */
 internal object PdfImporter {
 
-    private const val MAX_TEXT_PAGES = 60
-    private const val MAX_IMAGE_PAGES = 4
+    private const val MAX_TEXT_PAGES = 1_000
+    private const val MAX_IMAGE_PAGES = 8
     private const val TARGET_LONG_EDGE = 1568f
     private const val JPEG_QUALITY = 82
     private const val MIN_TEXT_CHARS = 20
@@ -31,6 +34,9 @@ internal object PdfImporter {
                 val descriptor = context.contentResolver.openFileDescriptor(uri, "r")
                     ?: throw IllegalArgumentException("PDF 파일을 열 수 없습니다.")
                 descriptor.use { pfd ->
+                    extractWithModule(pfd)?.let { text ->
+                        return@runCatching listOf(AttachmentStore.saveText(context, displayName, text))
+                    }
                     val renderer = try {
                         PdfRenderer(pfd)
                     } catch (e: SecurityException) {
@@ -61,7 +67,8 @@ internal object PdfImporter {
                                 AttachmentStore.importImage(
                                     context,
                                     bytes,
-                                    "$displayName ${i + 1}쪽",
+                                    if (pages < pageCount && i == pages - 1) "$displayName ${i + 1}쪽 (전체 ${pageCount}쪽 중 앞 ${pages}쪽만)"
+                                    else "$displayName ${i + 1}쪽",
                                 ),
                             )
                         }
@@ -72,6 +79,21 @@ internal object PdfImporter {
                 }
             }
         }
+
+    /** Android 12 to 14 can read the text layer too once the phone has the system update that brings this class. */
+    private fun extractWithModule(pfd: ParcelFileDescriptor): String? {
+        if (Build.VERSION.SDK_INT !in Build.VERSION_CODES.S..Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return null
+        if (SdkExtensions.getExtensionVersion(Build.VERSION_CODES.S) < 13) return null
+        // A locked or damaged file is explained by the normal way below.
+        return runCatching {
+            PdfRendererPreV(pfd.dup()).use { renderer ->
+                (0 until minOf(renderer.pageCount, MAX_TEXT_PAGES)).mapNotNull { index ->
+                    val text = renderer.openPage(index).use { page -> page.textContents.joinToString("\n") { it.text } }
+                    if (text.isBlank()) null else "--- ${index + 1}쪽 ---\n$text"
+                }.joinToString("\n\n")
+            }
+        }.getOrNull()?.takeIf { text -> text.count { !it.isWhitespace() } >= MIN_TEXT_CHARS }
+    }
 
     /** Android 15 exposes the embedded text layer; older versions cannot read text from a PDF. */
     @RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)

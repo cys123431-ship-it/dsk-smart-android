@@ -28,18 +28,7 @@ class ExportService(private val context: Context) {
             val fileName = "${safeTitle}_${timestamp()}.${format.extension}"
             val dir = File(context.cacheDir, "exports").apply { mkdirs() }
             val target = File(dir, fileName)
-            val blocks = MarkdownParser.parse(markdown)
-
-            when (format) {
-                ExportFormat.MARKDOWN -> target.writeText(markdown)
-                ExportFormat.TEXT -> target.writeText(toPlainText(title, blocks))
-                ExportFormat.WORD -> DocxWriter.write(target, title, blocks)
-                ExportFormat.EXCEL -> XlsxWriter.write(target, title, blocks)
-                ExportFormat.POWERPOINT -> PptxWriter.write(target, title, blocks)
-                ExportFormat.PDF -> PdfWriter.write(target, title, blocks)
-            }
-
-            require(target.exists() && target.length() > 0) { "파일을 만들지 못했습니다." }
+            DocumentWriter.write(target, title, markdown, format)
             ExportResult(target, format.mimeType, format)
         }
     }
@@ -78,52 +67,11 @@ class ExportService(private val context: Context) {
         runCatching { context.startActivity(intent) }
     }
 
-    private fun toPlainText(title: String, blocks: List<MdBlock>): String = buildString {
-        appendLine(title)
-        appendLine("=".repeat(title.length.coerceAtMost(60)))
-        appendLine()
-        blocks.forEach { block ->
-            when (block) {
-                is MdBlock.Heading -> {
-                    appendLine()
-                    appendLine(MarkdownParser.stripInline(block.text).uppercase())
-                    appendLine("-".repeat(40))
-                }
-                is MdBlock.Paragraph -> {
-                    appendLine(MarkdownParser.stripInline(block.text))
-                    appendLine()
-                }
-                is MdBlock.Quote -> {
-                    appendLine("  “${MarkdownParser.stripInline(block.text)}”")
-                    appendLine()
-                }
-                is MdBlock.Bullet -> {
-                    block.items.forEachIndexed { index, item ->
-                        val marker = if (block.ordered) "${index + 1}." else "-"
-                        appendLine("$marker ${MarkdownParser.stripInline(item)}")
-                    }
-                    appendLine()
-                }
-                is MdBlock.Code -> {
-                    appendLine(block.code)
-                    appendLine()
-                }
-                is MdBlock.Table -> {
-                    appendLine(block.header.joinToString(" | "))
-                    appendLine("-".repeat(40))
-                    block.rows.forEach { appendLine(it.joinToString(" | ")) }
-                    appendLine()
-                }
-                MdBlock.Rule -> appendLine("-".repeat(40))
-            }
-        }
-    }
-
     private fun sanitize(raw: String): String {
         val cleaned = raw.replace(Regex("[\\\\/:*?\"<>|\\n\\r]"), "_").trim().trim('.')
         return cleaned.ifBlank { "DSK_문서" }.take(40)
     }
 
     private fun timestamp(): String =
-        SimpleDateFormat("yyyyMMdd_HHmm", Locale.KOREA).format(Date())
+        SimpleDateFormat("yyyyMMdd_HHmmss", Locale.KOREA).format(Date())
 }

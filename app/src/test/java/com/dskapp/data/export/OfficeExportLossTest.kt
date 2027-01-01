@@ -176,5 +176,31 @@ class OfficeExportLossTest {
         }
         return count
     }
-}
 
+    @Test
+    fun numberedAndNestedItemsKeepNumberAndIndent() {
+        val xml = pptxXml("## 순서\n3. 셋째\n4. 넷째\n\n- 위\n  - 아래")
+
+        assertTrue(xml.contains("3. 셋째"))
+        assertTrue(xml.contains("4. 넷째"))
+        val nested = Regex("<a:p>(?:(?!</a:p>).)*아래").find(xml)!!.value
+        assertTrue(nested, nested.contains("marL=\"571500\""))
+    }
+
+    @Test
+    fun emojiAtTheCutOfALongCodeLineSurvives() {
+        val xml = pptxXml("## 코드\n```\n" + "a".repeat(499) + "😀" + "b".repeat(20) + "\n```")
+
+        assertTrue(xml.contains("😀"))
+    }
+
+    @Test
+    fun wordPropertiesKeepSchemaOrder() {
+        val file = newTempFile("docx")
+        DocxWriter.write(file, "보고서", MarkdownParser.parse("# 제목\n\n> 인용"))
+        val xml = readEntries(file).values.joinToString("\n")
+
+        assertFalse("color comes before sz", Regex("<w:sz [^>]*/><w:color ").containsMatchIn(xml))
+        assertFalse("pBdr comes before ind", Regex("<w:ind [^>]*/><w:pBdr>").containsMatchIn(xml))
+    }
+}

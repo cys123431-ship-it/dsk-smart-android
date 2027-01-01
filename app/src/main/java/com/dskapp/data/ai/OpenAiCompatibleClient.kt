@@ -317,7 +317,7 @@ class OpenAiCompatibleClient(
 
     override suspend fun listModelsFor(config: ProviderConfig): Result<ModelListing> =
         withContext(Dispatchers.IO) {
-            if (config.baseUrl.isBlank() || config.apiKey.isBlank()) {
+            if (!config.isReachable) {
                 return@withContext Result.failure<ModelListing>(
                     IllegalStateException("설정이 필요합니다.")
                 )
@@ -325,7 +325,7 @@ class OpenAiCompatibleClient(
             try {
                 val request = Request.Builder()
                     .url(config.endpoint("models"))
-                    .addHeader("Authorization", "Bearer ${config.apiKey}")
+                    .authorize(config)
                     .get()
                     .build()
                 val reply = fetch(request)
@@ -587,7 +587,7 @@ class OpenAiCompatibleClient(
         val extra = config.extraParams.orEmpty().filterKeys { it !in PROTECTED_KEYS }
         return Request.Builder()
             .url(config.endpoint(path))
-            .addHeader("Authorization", "Bearer ${config.apiKey}")
+            .authorize(config)
             .addHeader("Content-Type", "application/json")
             .addHeader("Accept", if (attempt.stream) "text/event-stream" else "application/json")
             .post(JsonObject(body + extra).toString().toRequestBody(JSON_MEDIA_TYPE))
@@ -658,6 +658,10 @@ class OpenAiCompatibleClient(
         if (!aboutModel || !missing) return null
         val name = MODEL_NAME.find(text)?.groupValues?.get(1).orEmpty()
         return AiError.ModelUnavailable(name)
+    }
+
+    private fun Request.Builder.authorize(config: ProviderConfig) = apply {
+        if (config.apiKey.isNotBlank()) addHeader("Authorization", "Bearer ${config.apiKey}")
     }
 
     companion object {

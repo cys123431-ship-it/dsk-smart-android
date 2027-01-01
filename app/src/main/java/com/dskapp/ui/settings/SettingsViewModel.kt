@@ -16,6 +16,8 @@ import com.dskapp.data.ai.ModelRefresher
 import com.dskapp.data.ai.OpenAiCompatibleClient
 import com.dskapp.data.ai.ProviderConfig
 import com.dskapp.data.ai.userMessage
+import com.dskapp.data.backup.BackupCommand
+import com.dskapp.data.backup.BackupResult
 import com.dskapp.data.backup.BackupService
 import com.dskapp.data.chat.ChatRepository
 import com.dskapp.data.commands.CommandRepository
@@ -32,6 +34,7 @@ import com.dskapp.ui.lock.AppLock
 import com.dskapp.data.settings.ServerPresets
 import com.dskapp.data.settings.ServerState
 import com.dskapp.data.settings.SettingsRepository
+import com.dskapp.di.ServiceLocator
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -66,6 +69,7 @@ data class SettingsUiState(
     val estimatedCostUsd: Double? = null,
     val isBackupRunning: Boolean = false,
     val autoReadLinks: Boolean = true,
+    val readAnswers: Boolean = false,
     val webSearch: Boolean = true,
     val searchEngine: String = "",
     val appLock: Boolean = false,
@@ -96,6 +100,8 @@ data class SettingsUiState(
     val networkSummary: String = "",
     /** True while the QR scanner camera is open; it is shut as soon as a code is read. */
     val isScanningQr: Boolean = false,
+    /** A backup just read that also holds settings, waiting for the user's yes or no. */
+    val offeredSettings: BackupResult? = null,
     /** Shown when the camera cannot start; the section then explains the manual way. */
     val qrMessage: String? = null
 )
@@ -166,6 +172,7 @@ class SettingsViewModel(
                             themeMode = settings.themeMode,
                             fontScale = settings.fontScale,
                             autoReadLinks = settings.autoReadLinks,
+                            readAnswers = settings.readAnswers,
                             webSearch = settings.webSearch,
                             searchEngine = settings.searchProvider.label,
                             appLock = settings.appLock,
@@ -314,6 +321,27 @@ class SettingsViewModel(
             null
         }
 
+    /** Applies or drops the settings found in the backup that was just read. */
+    fun answerSettingsOffer(apply: Boolean) {
+        val offer = _uiState.value.offeredSettings ?: return
+        _uiState.update { it.copy(offeredSettings = null) }
+        if (!apply) return
+        repository.importSettings(offer.settings)
+        val known = commandRepository.commands.value.map { it.label to it.prompt }.toSet()
+        offer.commands.filterNot { (it.label to it.prompt) in known }.forEach { commandRepository.add(it.label, it.prompt) }
+        val settings = repository.state.value
+        selectServer(_uiState.value.serverId)
+        _uiState.update {
+            it.copy(
+                model = settings.model,
+                customInstructions = settings.customInstructions,
+                message = "설정을 적용했습니다. 키는 백업에 없으니 서버마다 다시 입력해 주세요."
+            )
+        }
+    }
+
+    private fun needsKey(serverId: String): Boolean = ServerPresets.preset(serverId)?.needsKey ?: true
+
     private fun modelForServer(serverId: String, modelKey: String): String {
         val (selectedServerId, model) = ServerPresets.split(modelKey)
         return if (selectedServerId == serverId) model else ""
@@ -362,15 +390,15 @@ class SettingsViewModel(
                 _uiState.update { it.copy(message = "모델 이름을 입력해 주세요.") }
                 return
             }
-            apiKey.isBlank() && !state.hasStoredKey -> {
+            apiKey.isBlank() && !state.hasStoredKey && needsKey(state.serverId) -> {
                 _uiState.update { it.copy(message = "API 키를 입력해 주세요.") }
                 return
             }
         }
 
         // An empty field preserves only the edited provider's key for the same host.
-        val effectiveKey = apiKey.ifBlank { storedKeyFor(state.serverId, baseUrl) }
-        if (effectiveKey.isNullOrBlank()) {
+        val effectiveKey = apiKey.ifBlank { storedKeyFor(state.serverId, baseUrl).orEmpty() }
+        if (effectiveKey.isBlank() && needsKey(state.serverId)) {
             _uiState.update { it.copy(message = NEW_SERVER_NEEDS_KEY) }
             return
         }
@@ -394,7 +422,7 @@ class SettingsViewModel(
                 baseUrl = storedBaseUrlFor(state.serverId),
                 model = model,
                 apiKey = "",
-                hasStoredKey = true,
+                hasStoredKey = effectiveKey.isNotBlank(),
                 servers = repository.state.value.servers,
                 isLoadingModels = false,
                 isTesting = false,
@@ -421,15 +449,16 @@ class SettingsViewModel(
         val baseUrl = state.baseUrl.trim()
         if (baseUrl.isBlank()) return
         val effectiveKey = state.apiKey.trim().ifBlank {
-            storedKeyFor(state.serverId, baseUrl)
+            storedKeyFor(state.serverId, baseUrl).orEmpty()
         }
-        if (effectiveKey.isNullOrBlank()) return
+        if (effectiveKey.isBlank() && needsKey(state.serverId)) return
 
         val cfg = ProviderConfig(
             baseUrl = baseUrl,
             apiKey = effectiveKey,
             model = "",
-            apiType = state.apiType
+            apiType = state.apiType,
+            needsKey = needsKey(state.serverId)
         )
 
         modelRequestJob?.cancel()
@@ -451,6 +480,7 @@ class SettingsViewModel(
                         models = models,
                         fetchedFrom = baseUrl
                     )
+                    launch { ServiceLocator.modelRefresher(appContext).saveInfo(state.serverId, listing) }
                 }
 
                 val missing = currentModel.isNotBlank() &&
@@ -488,9 +518,9 @@ class SettingsViewModel(
         }
 
         val effectiveKey = state.apiKey.trim().ifBlank {
-            storedKeyFor(state.serverId, baseUrl)
+            storedKeyFor(state.serverId, baseUrl).orEmpty()
         }
-        if (effectiveKey.isNullOrBlank()) {
+        if (effectiveKey.isBlank() && needsKey(state.serverId)) {
             _uiState.update {
                 it.copy(
                     message = if (state.hasStoredKey) {
@@ -507,7 +537,8 @@ class SettingsViewModel(
             baseUrl = baseUrl,
             apiKey = effectiveKey,
             model = "",
-            apiType = state.apiType
+            apiType = state.apiType,
+            needsKey = needsKey(state.serverId)
         )
 
         modelRequestJob?.cancel()
@@ -532,6 +563,7 @@ class SettingsViewModel(
                             models = models,
                             fetchedFrom = baseUrl
                         )
+                        launch { ServiceLocator.modelRefresher(appContext).saveInfo(state.serverId, listing) }
                     }
 
                     val hidden = listing.all.size - models.size
@@ -605,9 +637,9 @@ class SettingsViewModel(
 
         // A test must never borrow the selected model's key from another provider.
         val effectiveKey = state.apiKey.trim().ifBlank {
-            storedKeyFor(state.serverId, baseUrl)
+            storedKeyFor(state.serverId, baseUrl).orEmpty()
         }
-        if (effectiveKey.isNullOrBlank()) {
+        if (effectiveKey.isBlank() && needsKey(state.serverId)) {
             _uiState.update { it.copy(message = NEW_SERVER_NEEDS_KEY) }
             return
         }
@@ -617,7 +649,8 @@ class SettingsViewModel(
             apiKey = effectiveKey,
             model = testModel,
             apiType = state.apiType,
-            modelKey = ServerPresets.qualify(state.serverId, testModel)
+            modelKey = ServerPresets.qualify(state.serverId, testModel),
+            needsKey = needsKey(state.serverId)
         )
 
         connectionTestJob?.cancel()
@@ -727,6 +760,8 @@ class SettingsViewModel(
     fun resetCommands() = commandRepository.resetDefaults()
 
     fun setAutoReadLinks(enabled: Boolean) = repository.saveAutoReadLinks(enabled)
+
+    fun setReadAnswers(enabled: Boolean) = repository.saveReadAnswers(enabled)
 
     fun setWebSearch(enabled: Boolean) = repository.saveWebSearch(enabled)
 
@@ -1157,7 +1192,11 @@ class SettingsViewModel(
             val result = runCatching {
                 val output = appContext.contentResolver.openOutputStream(uri)
                     ?: error("저장 위치를 열 수 없습니다.")
-                output.use { BackupService(appContext, chatRepository).export(it) }
+                output.use { BackupService(appContext, chatRepository).export(
+                        it,
+                        settings = repository.exportSettings(),
+                        commands = commandRepository.commands.value.map { c -> BackupCommand(c.label, c.prompt) }
+                    ) }
             }
             _uiState.update { current ->
                 result.fold(
@@ -1192,6 +1231,7 @@ class SettingsViewModel(
                     onSuccess = { r ->
                         current.copy(
                             isBackupRunning = false,
+                            offeredSettings = r.takeIf { it.settings.isNotEmpty() || it.commands.isNotEmpty() },
                             message = "대화 ${r.conversations}개를 불러왔습니다. " +
                                 "(메시지 ${r.messages}개, 파일 ${r.files}개)"
                         )

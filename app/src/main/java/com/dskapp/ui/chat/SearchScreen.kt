@@ -28,13 +28,18 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.FilterChip
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.dskapp.data.chat.ConversationEntity
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -54,6 +59,7 @@ fun SearchScreen(
 ) {
     val query by viewModel.query.collectAsState()
     val results by viewModel.results.collectAsState()
+    var folder by rememberSaveable(query) { mutableStateOf<String?>(null) }
 
     Scaffold(
         topBar = {
@@ -98,13 +104,25 @@ fun SearchScreen(
             when {
                 query.isBlank() -> Hint("대화 제목과 메시지 내용을 함께 검색합니다.")
                 results.isEmpty() -> Hint("'$query' 에 대한 결과가 없습니다.")
-                else -> LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                    items(results, key = { it.id }) { conversation ->
-                        SearchResultRow(
-                            conversation = conversation,
-                            onClick = { onOpenConversation(conversation.id) }
-                        )
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                else -> {
+                    val folders = results.mapNotNull { it.conversation.folder }.distinct().sorted()
+                    val shown = results.filter { folder == null || it.conversation.folder == folder }
+                    if (folders.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(selected = folder == null, onClick = { folder = null }, label = { Text("모두") })
+                            folders.forEach { name ->
+                                FilterChip(selected = folder == name, onClick = { folder = name }, label = { Text("📁 $name") })
+                            }
+                        }
+                    }
+                    LazyColumn(modifier = Modifier.fillMaxWidth()) {
+                        items(shown, key = { it.conversation.id }) { result ->
+                            SearchResultRow(result, onClick = { onOpenConversation(result.conversation.id) })
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        }
                     }
                 }
             }
@@ -113,10 +131,8 @@ fun SearchScreen(
 }
 
 @Composable
-private fun SearchResultRow(
-    conversation: ConversationEntity,
-    onClick: () -> Unit
-) {
+private fun SearchResultRow(result: SearchResult, onClick: () -> Unit) {
+    val conversation = result.conversation
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -129,8 +145,18 @@ private fun SearchResultRow(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+        result.snippet?.let {
+            Text(
+                text = it,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(top = 2.dp)
+            )
+        }
         Text(
-            text = formatDate(conversation.updatedAt),
+            text = formatDate(conversation.updatedAt) + conversation.folder?.let { " · 📁 $it" }.orEmpty(),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(top = 2.dp)

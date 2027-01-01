@@ -20,10 +20,16 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.dskapp.data.settings.Role
+import com.dskapp.data.settings.RoleStore
+import com.dskapp.di.ServiceLocator
 import com.dskapp.data.ai.EffortChoice
 import com.dskapp.data.chat.AnswerDetail
 import com.dskapp.data.chat.ConversationOptions
@@ -37,6 +43,7 @@ fun ThreadOptionsSheet(
     defaultEffort: EffortChoice,
     defaultMaxTokens: Int,
     onChange: (ConversationOptions) -> Unit,
+    onModel: (String?) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -76,6 +83,14 @@ fun ThreadOptionsSheet(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            RoleChoice(options) { role ->
+                instructions = role.instructions
+                onChange(
+                    options.copy(instructions = role.instructions, effort = role.effort, detail = role.detail, useTools = role.useTools)
+                )
+                onModel(role.model)
+            }
 
             Text(
                 text = "추론 단계",
@@ -137,6 +152,8 @@ fun ThreadOptionsSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            ToolChoice(options, onChange)
+
             Text(
                 text = "이 대화에만 적용할 지시문",
                 style = MaterialTheme.typography.titleMedium
@@ -175,6 +192,66 @@ fun ThreadOptionsSheet(
             }
         }
     }
+}
+
+/** Takes over what a saved role says; everything can still be changed afterwards. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RoleChoice(options: ConversationOptions, onPick: (Role) -> Unit) {
+    val context = LocalContext.current
+    val saved by remember { ServiceLocator.roles(context) }.roles.collectAsStateWithLifecycle()
+    Text(text = "역할", style = MaterialTheme.typography.titleMedium)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        saved.ifEmpty { RoleStore.examples }.forEach { role ->
+            FilterChip(
+                selected = options.instructions.isNotBlank() && options.instructions == role.instructions,
+                onClick = { onPick(role) },
+                label = { Text(role.name) },
+                modifier = Modifier.heightIn(min = 40.dp)
+            )
+        }
+    }
+    Text(
+        text = "누르면 그 역할의 지시문·모델·답변 방식이 이 대화에 들어갑니다. 역할은 도구 > 역할에서 만들고 고칩니다.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
+}
+
+/** Whether the model may use tools here, and those of which MCP servers. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ToolChoice(options: ConversationOptions, onChange: (ConversationOptions) -> Unit) {
+    val context = LocalContext.current
+    val servers by remember { ServiceLocator.mcp(context) }.servers.collectAsStateWithLifecycle()
+    Text(text = "도구", style = MaterialTheme.typography.titleMedium)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        FilterChip(
+            selected = options.useTools,
+            onClick = { onChange(options.copy(useTools = !options.useTools)) },
+            label = { Text("도구 쓰기") },
+            modifier = Modifier.heightIn(min = 40.dp)
+        )
+        if (options.useTools && servers.isNotEmpty()) {
+            val active = options.mcpServers ?: servers.filter { it.isEnabled }.map { it.id }
+            servers.forEach { server ->
+                FilterChip(
+                    selected = server.id in active,
+                    onClick = { onChange(options.copy(mcpServers = if (server.id in active) active - server.id else active + server.id)) },
+                    label = { Text(server.name) },
+                    modifier = Modifier.heightIn(min = 40.dp)
+                )
+            }
+            if (options.mcpServers != null) {
+                TextButton(onClick = { onChange(options.copy(mcpServers = null)) }) { Text("앱 기본으로") }
+            }
+        }
+    }
+    Text(
+        text = "켜 두면 모델이 파일 만들기, 그림 그리기, 연결한 서버의 기능을 쓸 수 있습니다. 돈이 들거나 내용을 밖으로 보내는 일은 먼저 물어봅니다.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant
+    )
 }
 
 private fun maxTokenChoices(): List<Pair<String, Int?>> = listOf(

@@ -13,6 +13,12 @@ import androidx.room.RoomDatabase
 import androidx.room.Transaction
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.dskapp.data.library.LibraryDao
+import com.dskapp.data.library.LibraryItem
+import com.dskapp.data.usage.UsageDao
+import com.dskapp.data.usage.UsageEntry
+import com.dskapp.data.work.WorkDao
+import com.dskapp.data.work.WorkItem
 import kotlinx.coroutines.flow.Flow
 
 /** One chat thread shown in the drawer / tablet list, exactly like ChatGPT's history. */
@@ -29,7 +35,9 @@ data class ConversationEntity(
     val summary: String? = null,
     val summaryUpToId: Long? = null,
     /** [ConversationOptions] as JSON; null means the app defaults. */
-    val options: String? = null
+    val options: String? = null,
+    /** Folder name; null is "no folder". */
+    val folder: String? = null
 )
 
 /**
@@ -63,7 +71,11 @@ data class MessageEntity(
     val reasoning: String? = null,
     @ColumnInfo(defaultValue = "0") val isBookmarked: Boolean = false,
     /** [AnswerMeta] as JSON: how the answer ended, time, cost. Null for older answers. */
-    val meta: String? = null
+    val meta: String? = null,
+    /** Kept word for word even when older messages are folded into the summary. */
+    @ColumnInfo(defaultValue = "0") val isPinned: Boolean = false,
+    /** Shown but never sent to the model. */
+    @ColumnInfo(defaultValue = "0") val isExcluded: Boolean = false
 )
 
 /** A starred answer with the title of its thread, for the 즐겨찾기 screen. */
@@ -144,6 +156,12 @@ interface ChatDao {
         return newId
     }
 
+    /** All threads of a backup or none of them. */
+    @Transaction
+    suspend fun insertThreads(threads: List<Pair<ConversationEntity, List<MessageEntity>>>) = threads.forEach { (conversation, messages) ->
+        insertThread(conversation, messages)
+    }
+
     @Insert
     suspend fun insertConversation(conversation: ConversationEntity): Long
 
@@ -167,6 +185,18 @@ interface ChatDao {
 
     @Query("UPDATE conversations SET summary = :summary, summaryUpToId = :upToId WHERE id = :id")
     suspend fun setSummary(id: Long, summary: String?, upToId: Long?)
+
+    @Query("UPDATE conversations SET folder = :folder WHERE id = :id")
+    suspend fun setFolder(id: Long, folder: String?)
+
+    @Query("UPDATE conversations SET folder = :to WHERE folder = :from")
+    suspend fun renameFolder(from: String, to: String?)
+
+    @Query("UPDATE messages SET isPinned = :pinned WHERE id = :id")
+    suspend fun setMessagePinned(id: Long, pinned: Boolean)
+
+    @Query("UPDATE messages SET isExcluded = :excluded WHERE id = :id")
+    suspend fun setExcluded(id: Long, excluded: Boolean)
 
     @Query("DELETE FROM conversations WHERE id = :id")
     suspend fun deleteConversation(id: Long)
@@ -218,12 +248,18 @@ interface ChatDao {
 }
 
 @Database(
-    entities = [ConversationEntity::class, MessageEntity::class],
-    version = 4,
+    entities = [
+        ConversationEntity::class, MessageEntity::class,
+        UsageEntry::class, LibraryItem::class, WorkItem::class
+    ],
+    version = 5,
     exportSchema = true
 )
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun chatDao(): ChatDao
+    abstract fun usageDao(): UsageDao
+    abstract fun libraryDao(): LibraryDao
+    abstract fun workDao(): WorkDao
 
     companion object {
         const val NAME = "dsk_chat.db"
@@ -254,5 +290,32 @@ abstract class ChatDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE conversations ADD COLUMN options TEXT")
             }
         }
+
+        /** v5: folders, pinned and excluded messages, usage log, file library, work queue. */
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) = MIGRATION_4_5_SQL.forEach(db::execSQL)
+        }
+
+        internal val MIGRATION_4_5_SQL = listOf(
+            "ALTER TABLE conversations ADD COLUMN folder TEXT",
+            "ALTER TABLE messages ADD COLUMN isPinned INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE messages ADD COLUMN isExcluded INTEGER NOT NULL DEFAULT 0",
+            "CREATE TABLE IF NOT EXISTS `usage_log` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`at` INTEGER NOT NULL, `model` TEXT NOT NULL, `feature` TEXT NOT NULL, " +
+                "`promptTokens` INTEGER NOT NULL, `completionTokens` INTEGER NOT NULL, `costUsd` REAL, " +
+                "`durationMs` INTEGER NOT NULL, `firstTokenMs` INTEGER, `ok` INTEGER NOT NULL, `error` TEXT)",
+            "CREATE INDEX IF NOT EXISTS `index_usage_log_at` ON `usage_log` (`at`)",
+            "CREATE TABLE IF NOT EXISTS `library` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`path` TEXT NOT NULL, `name` TEXT NOT NULL, `mime` TEXT NOT NULL, `kind` TEXT NOT NULL, " +
+                "`sizeBytes` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `conversationId` INTEGER, " +
+                "`source` TEXT NOT NULL, `model` TEXT, `prompt` TEXT)",
+            "CREATE INDEX IF NOT EXISTS `index_library_createdAt` ON `library` (`createdAt`)",
+            "CREATE TABLE IF NOT EXISTS `work` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, " +
+                "`kind` TEXT NOT NULL, `title` TEXT NOT NULL, `state` TEXT NOT NULL, `payload` TEXT NOT NULL, " +
+                "`done` INTEGER NOT NULL, `total` INTEGER NOT NULL, `status` TEXT, `createdAt` INTEGER NOT NULL, " +
+                "`updatedAt` INTEGER NOT NULL, `workedMs` INTEGER NOT NULL, `conversationId` INTEGER, " +
+                "`costUsd` REAL, `error` TEXT, `log` TEXT NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS `index_work_state` ON `work` (`state`)"
+        )
     }
 }

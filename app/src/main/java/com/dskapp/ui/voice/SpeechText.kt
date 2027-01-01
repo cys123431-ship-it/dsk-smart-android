@@ -34,6 +34,8 @@ object SpeechText {
                 is MdBlock.Table -> block.rows.forEach { row ->
                     appendLine(builder, row.joinToString(", "))
                 }
+                is MdBlock.Image -> appendLine(builder, block.alt)
+                is MdBlock.Chart -> appendLine(builder, block.chart.title)
                 is MdBlock.Rule -> Unit
             }
         }

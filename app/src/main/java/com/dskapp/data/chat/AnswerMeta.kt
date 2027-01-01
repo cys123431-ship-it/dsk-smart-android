@@ -20,7 +20,9 @@ data class AnswerMeta(
     val continues: Int = 0,
     val costUsd: Double? = null,
     val receivedChars: Int = 0,
-    val storedChars: Int = 0
+    val storedChars: Int = 0,
+    /** Model that was chosen but could not answer, so [model] stepped in. */
+    val insteadOf: String? = null
 ) {
     val stopReason: StopReason
         get() = StopReason.entries.firstOrNull {
@@ -71,13 +73,19 @@ data class ConversationOptions(
     val effort: String? = null,
     val maxOutputTokens: Int? = null,
     val detail: String = "",
-    val instructions: String = ""
+    val instructions: String = "",
+    /** MCP servers of this conversation; null uses the ones switched on for every conversation. */
+    val mcpServers: List<String>? = null,
+    /** False keeps the model from using any tool here. */
+    val useTools: Boolean = true
 ) {
     val isDefault: Boolean
         get() = effort == null &&
             maxOutputTokens == null &&
             detail.isBlank() &&
-            instructions.isBlank()
+            instructions.isBlank() &&
+            mcpServers == null &&
+            useTools
 
     fun encode(): String = answerJson.encodeToString(ConversationOptions.serializer(), this)
 

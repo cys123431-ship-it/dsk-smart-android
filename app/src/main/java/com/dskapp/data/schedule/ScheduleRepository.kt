@@ -51,7 +51,10 @@ class ScheduleRepository(context: Context) {
         val index = current.indexOfFirst { it.id == id }
         if (index < 0) return
         val old = current[index]
+        val runs = old.runCount + 1
         current[index] = old.copy(
+            runCount = runs,
+            enabled = old.enabled && (old.maxRuns == null || runs < old.maxRuns),
             lastRunAt = at,
             lastError = error,
             conversationId = conversationId ?: old.conversationId

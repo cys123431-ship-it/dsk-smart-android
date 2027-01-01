@@ -12,8 +12,14 @@ import kotlinx.serialization.json.Json
 data class BackupFile(
     val version: Int = 1,
     val exportedAt: Long,
-    val conversations: List<BackupConversation>
+    val conversations: List<BackupConversation>,
+    /** App settings without any key; see SettingsBackup. */
+    val settings: Map<String, String> = emptyMap(),
+    val commands: List<BackupCommand> = emptyList()
 )
+
+@Serializable
+data class BackupCommand(val label: String, val prompt: String)
 
 /** A thread without ids or summaries: restored threads always get fresh ids and rebuilt summaries. */
 @Serializable
@@ -24,6 +30,7 @@ data class BackupConversation(
     val isPinned: Boolean = false,
     val model: String? = null,
     val options: String? = null,
+    val folder: String? = null,
     val messages: List<BackupMessage> = emptyList()
 )
 
@@ -39,7 +46,9 @@ data class BackupMessage(
     val attachments: List<BackupAttachment> = emptyList(),
     val reasoning: String? = null,
     val isBookmarked: Boolean = false,
-    val meta: String? = null
+    val meta: String? = null,
+    val isPinned: Boolean = false,
+    val isExcluded: Boolean = false
 )
 
 /** [entry] is the file's name inside the zip's `files/` folder (e.g. `files/a1b2.png`). */

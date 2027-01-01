@@ -68,7 +68,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dskapp.data.schedule.ScheduleCalc
 import com.dskapp.data.schedule.ScheduleNotifier
 import com.dskapp.data.schedule.ScheduledTask
-import com.dskapp.ui.components.ModelMenuItems
+import com.dskapp.data.settings.ServerPresets
+import com.dskapp.ui.components.ModelPickerSheet
 import com.dskapp.ui.components.modelLabel
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -372,6 +373,9 @@ private fun TaskEditorDialog(
     var showTimePicker by remember { mutableStateOf(false) }
     var modelMenuOpen by remember { mutableStateOf(false) }
 
+    // Repetition, end and conditions; the fields above are put in when saving.
+    var rules by remember { mutableStateOf(initial ?: ScheduledTask(id = "", name = "", prompt = "", hour = 8, minute = 0)) }
+
     val canSave = name.isNotBlank() && prompt.isNotBlank() && days.isNotEmpty()
 
     AlertDialog(
@@ -431,6 +435,7 @@ private fun TaskEditorDialog(
                     TextButton(onClick = { days = setOf(1, 2, 3, 4, 5) }) { Text("평일") }
                     TextButton(onClick = { days = setOf(6, 7) }) { Text("주말") }
                 }
+                TaskRules(rules.copy(usePhoneAgent = usePhone)) { rules = it }
                 Spacer(Modifier.height(8.dp))
                 Column {
                     Text(text = "모델", style = MaterialTheme.typography.bodyMedium)
@@ -438,27 +443,16 @@ private fun TaskEditorDialog(
                         onClick = { modelMenuOpen = true },
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(model ?: ("기본 모델 (" + defaultModel.substringAfterLast('/') + ")"))
+                        Text(model?.let(ServerPresets::display) ?: ("기본 모델 (" + ServerPresets.shortName(defaultModel) + ")"))
                     }
-                    DropdownMenu(
-                        expanded = modelMenuOpen,
-                        onDismissRequest = { modelMenuOpen = false },
-                        // Bounded height: 100+ models would otherwise grow the menu past the
-                        // dialog. Past the cap the menu scrolls.
-                        modifier = Modifier.heightIn(max = MODEL_MENU_MAX_HEIGHT),
-                    ) {
-                        ModelMenuItems(
-                            models = models,
+                    if (modelMenuOpen) {
+                        ModelPickerSheet(
+                            title = "이 작업의 모델",
                             selected = model,
-                            onSelect = { candidate ->
-                                model = candidate
-                                modelMenuOpen = false
-                            },
-                            defaultLabel = "기본 모델 (" + defaultModel.substringAfterLast('/') + ")",
-                            // The button shows the short name, so the menu does too.
-                            labelFor = { candidate ->
-                                modelLabel(candidate, candidate.substringAfterLast('/'), unavailableModels)
-                            },
+                            onSelect = { model = it },
+                            onDismiss = { modelMenuOpen = false },
+                            defaultLabel = "기본 모델 (" + ServerPresets.shortName(defaultModel) + ")",
+                            showAuto = true,
                         )
                     }
                 }
@@ -485,31 +479,16 @@ private fun TaskEditorDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    val base = initial
-                    val result = if (base == null) {
-                        ScheduledTask(
-                            id = "",
-                            name = name.trim(),
-                            prompt = prompt.trim(),
-                            hour = hour,
-                            minute = minute,
-                            days = days,
-                            model = model,
-                            usePhoneAgent = usePhone,
-                            effort = effort?.id,
-                        )
-                    } else {
-                        base.copy(
-                            name = name.trim(),
-                            prompt = prompt.trim(),
-                            hour = hour,
-                            minute = minute,
-                            days = days,
-                            model = model,
-                            usePhoneAgent = usePhone,
-                            effort = effort?.id,
-                        )
-                    }
+                    val result = rules.copy(
+                        name = name.trim(),
+                        prompt = prompt.trim(),
+                        hour = hour,
+                        minute = minute,
+                        days = days,
+                        model = model,
+                        usePhoneAgent = usePhone,
+                        effort = effort?.id,
+                    )
                     onSave(result)
                 },
                 enabled = canSave,

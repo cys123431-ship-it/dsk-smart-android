@@ -1,5 +1,6 @@
 package com.dskapp.data.search
 
+import com.dskapp.data.document.SourcePicker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -36,12 +37,12 @@ class WebSearchRunner(
             }
         }
 
-        val pages = readPages(hits.take(PAGES_TO_READ))
+        val pages = readPages(hits.take(PAGES_TO_READ), queries.joinToString(" "))
         return SearchReport(queries, hits, pages, errors)
     }
 
     /** Reads the first hits in parallel; failures and timeouts are silently dropped. */
-    private suspend fun readPages(targets: List<SearchHit>): List<PageExcerpt> = coroutineScope {
+    private suspend fun readPages(targets: List<SearchHit>, topic: String): List<PageExcerpt> = coroutineScope {
         val deferred = targets.map { hit ->
             async {
                 val excerpt = try {
@@ -54,14 +55,15 @@ class WebSearchRunner(
                 excerpt?.getOrElse { e ->
                     if (e is CancellationException) throw e
                     null
-                }?.let { toExcerpt(hit, it) }
+                }?.let { toExcerpt(hit, it, topic) }
             }
         }
         deferred.mapNotNull { it.await() }
     }
 
-    private fun toExcerpt(hit: SearchHit, page: PageExcerpt): PageExcerpt? {
-        val text = cut(page.text)
+    private fun toExcerpt(hit: SearchHit, page: PageExcerpt, topic: String): PageExcerpt? {
+        // The answer is often far down a long page; its beginning alone would miss it.
+        val text = if (page.text.length <= PAGE_CHARS) page.text else cut(SourcePicker.pick(page.text, topic, PAGE_TOKENS))
         if (text.isBlank()) return null
         return PageExcerpt(page.url, page.title ?: hit.title, text)
     }
@@ -87,8 +89,9 @@ class WebSearchRunner(
     companion object {
         const val HITS_PER_QUERY = 5
         const val MAX_HITS = 8
-        const val PAGES_TO_READ = 3
-        const val PAGE_CHARS = 3000
+        const val PAGES_TO_READ = 4
+        const val PAGE_CHARS = 5000
+        private const val PAGE_TOKENS = 2_500
         const val PAGE_TIMEOUT_MS = 12_000L
     }
 }

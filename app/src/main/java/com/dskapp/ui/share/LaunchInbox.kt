@@ -49,6 +49,11 @@ object LaunchInbox {
         return true
     }
 
+    /** For screens of the app itself, e.g. to open a thread with a text in its input. */
+    fun offer(action: LaunchAction) {
+        _pending.value = action
+    }
+
     fun consume(action: LaunchAction) {
         _pending.compareAndSet(action, null)
     }

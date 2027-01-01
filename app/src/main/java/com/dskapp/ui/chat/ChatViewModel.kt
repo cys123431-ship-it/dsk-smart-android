@@ -51,8 +51,18 @@ import com.dskapp.data.log.ErrorLog
 import com.dskapp.data.search.SearchProtocol
 import com.dskapp.data.search.WebSearchRunner
 import com.dskapp.data.settings.SettingsRepository
+import com.dskapp.data.usage.UsageRepository
+import com.dskapp.data.ai.ModelRouter
+import com.dskapp.data.ai.SendEstimate
+import com.dskapp.data.ai.SendEstimator
 import com.dskapp.di.ServiceLocator
 import kotlinx.coroutines.CancellationException
+import com.dskapp.data.tools.ToolContext
+import com.dskapp.data.tools.ToolProtocol
+import com.dskapp.data.tools.ToolRunner
+import com.dskapp.data.tools.ToolSpec
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.serialization.json.JsonObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -82,7 +92,8 @@ class ChatViewModel(
     private val aiClient: AiClient,
     private val linkReader: LinkReader,
     private val webSearch: WebSearchRunner,
-    private val drafts: DraftStore
+    private val drafts: DraftStore,
+    private val usage: UsageRepository
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -97,6 +108,8 @@ class ChatViewModel(
     private var streamJob: Job? = null
     private var autoTitleJob: Job? = null
 
+    private var toolDecision: CompletableDeferred<ToolDecision>? = null
+
     /** The stored answer being written on; its growing copy is shown instead of it. */
     private var continuingId: Long? = null
 
@@ -104,6 +117,7 @@ class ChatViewModel(
         observeMessages()
         observeConversation()
         observeSettings()
+        observeEstimate()
         viewModelScope.launch {
             recoverPartialAnswer()
             restoreDraft()
@@ -216,6 +230,52 @@ class ChatViewModel(
         }
     }
 
+    private data class EstimateInput(
+        val text: String, val files: List<Attachment>, val count: Int, val model: String, val maxTokens: Int?
+    )
+
+    /** Works the estimate out while the user types, never while an answer is arriving. */
+    private fun observeEstimate() {
+        viewModelScope.launch {
+            _uiState.map {
+                EstimateInput(
+                    it.input.takeUnless { _ -> it.isSending || it.agentMode }.orEmpty(),
+                    it.pendingAttachments, it.messages.size, it.activeModel, it.options.maxOutputTokens
+                )
+            }.distinctUntilChanged().collectLatest { input ->
+                if (input.text.isBlank() && input.files.isEmpty()) {
+                    _uiState.update { it.copy(estimate = null) }
+                    return@collectLatest
+                }
+                delay(ESTIMATE_DELAY_MS)
+                val messages = _uiState.value.messages
+                val estimate = withContext(Dispatchers.Default) {
+                    runCatching { estimate(input, messages) }.getOrNull()
+                }
+                _uiState.update { it.copy(estimate = estimate) }
+            }
+        }
+    }
+
+    private suspend fun estimate(input: EstimateInput, messages: List<ChatMessage>): SendEstimate {
+        val settings = settingsRepository.state.value
+        val files = messages.filter { it.isUser }.flatMap { it.attachments } + input.files
+        val fileTokens = files.sumOf { file ->
+            if (file.kind == AttachmentKind.IMAGE) TOKENS_PER_IMAGE else (file.sizeBytes / BYTES_PER_TOKEN).toInt()
+        }
+        val tokens = ModelRouter.estimateTokens(input.text) +
+            messages.sumOf { if (it.isError || it.isExcluded) 0 else ModelRouter.estimateTokens(it.content) } + fileTokens
+        val estimate = SendEstimator.estimate(
+            inputTokens = tokens,
+            request = input.text,
+            maxOutputTokens = settings.outputTokens(input.maxTokens),
+            autoContinue = settings.autoContinue,
+            info = settingsRepository.infoOf(input.model),
+            stats = usage.recent(input.model)
+        ) { sent, received -> settingsRepository.costOf(input.model, sent.toLong(), received.toLong()) }
+        return if (estimate.warning != null) estimate else estimate.copy(warning = usage.budgetWarning())
+    }
+
     private fun MessageEntity.toUi() = ChatMessage(
         id = id,
         isUser = role == ROLE_USER,
@@ -226,6 +286,8 @@ class ChatViewModel(
         completionTokens = completionTokens,
         reasoning = reasoning,
         isBookmarked = isBookmarked,
+        isPinned = isPinned,
+        isExcluded = isExcluded,
         meta = AnswerMeta.decode(meta)
     )
 
@@ -249,6 +311,35 @@ class ChatViewModel(
         viewModelScope.launch {
             runCatching { chatRepository.setBookmarked(messageId, !message.isBookmarked) }
         }
+    }
+
+    fun togglePinned(messageId: Long) {
+        val message = _uiState.value.messages.firstOrNull { it.id == messageId && it.id > 0 } ?: return
+        viewModelScope.launch { runCatching { chatRepository.setMessagePinned(messageId, !message.isPinned) } }
+    }
+
+    fun toggleExcluded(messageId: Long) {
+        val message = _uiState.value.messages.firstOrNull { it.id == messageId && it.id > 0 } ?: return
+        viewModelScope.launch {
+            runCatching {
+                chatRepository.setExcluded(messageId, !message.isExcluded)
+                chatRepository.dropSummary(conversationId)
+            }
+        }
+    }
+
+    /** Opens a copy of the thread up to this message. */
+    fun branchFrom(messageId: Long, onCreated: (Long) -> Unit) {
+        viewModelScope.launch {
+            val id = runCatching { chatRepository.branch(appContext, conversationId, messageId) }.getOrNull()
+            if (id == null) _uiState.update { it.copy(banner = "대화를 나누지 못했습니다.") } else onCreated(id)
+        }
+    }
+
+    /** Puts a marked passage into the input to ask about it. */
+    fun quote(text: String) {
+        val quoted = text.trim().lines().joinToString("\n") { "> $it" }
+        _uiState.update { it.copy(input = if (it.input.isBlank()) "$quoted\n\n" else "${it.input.trimEnd()}\n\n$quoted\n\n") }
     }
 
     /** Picks the model for this thread only; null or the default model clears the override. */
@@ -319,9 +410,11 @@ class ChatViewModel(
             val skipped = uris.distinct().size - accepted.size
             _uiState.update { it.copy(isImporting = true) }
             val failures = mutableListOf<String>()
+            val long = mutableListOf<String>()
             for (uri in accepted) {
                 try {
                     val added = import(uri)
+                    long += added.filter { it.kind == AttachmentKind.TEXT_FILE && AttachmentStore.readText(it).length > AttachmentStore.MAX_CHAT_CHARS }.map { it.displayName }
                     _uiState.update { it.copy(pendingAttachments = it.pendingAttachments + added) }
                 } catch (e: CancellationException) {
                     throw e
@@ -341,6 +434,9 @@ class ChatViewModel(
                                 failures.take(3).joinToString(", ") + if (failures.size > 3) " 외" else ""
                         }
                     )
+                }
+                if (long.isNotEmpty()) {
+                    add("${long.joinToString()} 은(는) 길어서 채팅에는 앞 12만 자만 보냅니다. 전체를 쓰려면 도구의 '문서 만들기'에 넣으세요.")
                 }
                 if (skipped > 0) add("첨부는 한 번에 ${MAX_PENDING_ATTACHMENTS}개까지라 ${skipped}개는 넣지 않았습니다.")
             }
@@ -586,8 +682,11 @@ class ChatViewModel(
         val options = _uiState.value.options
         // Search results the answer used; stored with it so follow-up questions still see them.
         val searchFiles = mutableListOf<Attachment>()
+        // A continuation only writes on; it must not do anything a second time.
+        val tools = if (options.useTools && continuing == null) toolRunner(model ?: settings.model, options) else null
         val session = AnswerSession(
             ai = aiClient,
+            callTools = { calls, finalRound -> tools?.run(calls, finalRound).orEmpty() },
             search = { queries, finalRound ->
                 val report = webSearch.run(queries)
                 report.errors.forEach { ErrorLog.record("search", it) }
@@ -644,11 +743,16 @@ class ChatViewModel(
                 val searchEnabled = settings.webSearch && continuing == null
                 session.run(
                     AnswerRequest(
-                        system = buildSystemPrompt(context.summary, photoAttached, searchEnabled, options),
+                        system = buildSystemPrompt(context.summary, photoAttached, searchEnabled, options, tools?.specs.orEmpty()),
                         messages = context.messages,
                         model = model,
                         maxTokens = settings.outputTokens(options.maxOutputTokens),
-                        options = RequestOptions(EffortChoice.fromId(options.effort) ?: settings.effort),
+                        options = RequestOptions(
+                            EffortChoice.fromId(options.effort) ?: settings.effort,
+                            // Code of a private repository goes only to the server the user allowed.
+                            allowFallback = !ServiceLocator.appTools(appContext).isConfidential(conversationId)
+                        ),
+                        tools = tools?.specs.orEmpty(),
                         autoContinue = settings.autoContinue,
                         searchEnabled = searchEnabled,
                         continueFrom = continuing?.content.orEmpty()
@@ -674,9 +778,9 @@ class ChatViewModel(
                     stopped = job.isCancelled,
                     model = model,
                     continuing = continuing,
-                    attachments = searchFiles
+                    attachments = searchFiles + tools?.attachments.orEmpty()
                 )
-                if (!stored) AttachmentStore.deleteAll(searchFiles)
+                if (!stored) AttachmentStore.deleteAll(searchFiles + tools?.attachments.orEmpty())
                 val unsaved = session.snapshot.text
                 if (!stored && continuing == null && unsaved.isNotBlank()) {
                     // The database refused the answer (storage full): keep it for the next start.
@@ -694,6 +798,43 @@ class ChatViewModel(
         }
     }
 
+    /** The app's own tools and those of the MCP servers of this thread; null when there are none. */
+    private suspend fun toolRunner(model: String, options: ConversationOptions): ToolRunner? {
+        val pictures = _uiState.value.messages.flatMap { it.attachments }.filter { it.mimeType.startsWith("image/") && File(it.localPath).isFile }
+        val tools = ServiceLocator.appTools(appContext).tools(ToolContext(conversationId, model, pictures)) +
+            ServiceLocator.mcp(appContext).tools(options.mcpServers)
+        val allowed = HashSet<String>()
+        return ToolRunner(
+            tools,
+            approve = { spec, args -> spec.name in allowed || ask(spec, args, allowed) },
+            log = ServiceLocator.toolLog(appContext)::add
+        ).takeIf { it.specs.isNotEmpty() }
+    }
+
+    private suspend fun ask(spec: ToolSpec, args: JsonObject, allowed: MutableSet<String>): Boolean {
+        val decision = CompletableDeferred<ToolDecision>()
+        toolDecision = decision
+        _uiState.update { it.copy(toolRequest = ToolRequest(spec.title, spec.source, args.toString(), spec.effect, spec.allowAlways != null)) }
+        try {
+            return when (decision.await()) {
+                ToolDecision.NO -> false
+                ToolDecision.ONCE -> true
+                ToolDecision.THIS_ANSWER -> true.also { allowed += spec.name }
+                ToolDecision.ALWAYS -> true.also {
+                    allowed += spec.name
+                    spec.allowAlways?.invoke()
+                }
+            }
+        } finally {
+            toolDecision = null
+            _uiState.update { it.copy(toolRequest = null) }
+        }
+    }
+
+    fun decideTool(decision: ToolDecision) {
+        toolDecision?.complete(decision)
+    }
+
     /** What the answer's footer shows; a continued answer adds up both parts. */
     private fun answerMeta(
         snapshot: AnswerSnapshot,
@@ -709,11 +850,14 @@ class ChatViewModel(
             else -> report?.stop ?: StopReason.COMPLETE
         }
         val reasoningTokens = listOfNotNull(previous?.reasoningTokens, snapshot.usage?.reasoningTokens)
+        val asked = model ?: settings.model
+        val answeredBy = report?.answeredBy ?: asked
         val cost = snapshot.usage?.let {
-            settings.costUsd(it.promptTokens.toLong(), it.completionTokens.toLong())
+            settingsRepository.costOf(answeredBy, it.promptTokens.toLong(), it.completionTokens.toLong())
         }
         return AnswerMeta(
-            model = model ?: settings.model,
+            model = answeredBy,
+            insteadOf = asked.takeIf { it != answeredBy },
             effortSent = report?.sentEffort?.wire,
             effortConfirmed = report?.confirmedEffort,
             maxTokens = report?.maxTokens ?: 0,
@@ -809,9 +953,11 @@ class ChatViewModel(
         summary: String?,
         photoAttached: Boolean,
         webSearch: Boolean,
-        options: ConversationOptions
+        options: ConversationOptions,
+        tools: List<ToolSpec>
     ): String = buildString {
         append(Prompts.SYSTEM)
+        if (tools.isNotEmpty()) append("\n\n").append(ToolProtocol.instructions(tools))
         if (webSearch) append("\n\n").append(SearchProtocol.instructions(SearchProtocol.todayInKorea()))
         val custom = settingsRepository.state.value.customInstructions
         if (custom.isNotBlank()) {
@@ -841,7 +987,7 @@ class ChatViewModel(
      * simply dropped as before.
      */
     private suspend fun buildContext(model: String?, before: Long = Long.MAX_VALUE): HistoryContext {
-        val all = chatRepository.messages(conversationId).filter { !it.isError && it.id < before }
+        val all = chatRepository.messages(conversationId).filter { !it.isError && !it.isExcluded && it.id < before }
         val conversation = chatRepository.conversation(conversationId)
         var summary = conversation?.summary
         val upTo = conversation?.summaryUpToId ?: 0L
@@ -859,7 +1005,21 @@ class ChatViewModel(
             }
         }
 
-        return HistoryContext(summary, toAiMessages(pending))
+        // Pinned messages the summary has swallowed are sent word for word beside it.
+        val firstKept = pending.firstOrNull()?.id ?: Long.MAX_VALUE
+        val pinned = all.filter { it.isPinned && it.id < firstKept }.joinToString("\n\n") {
+            (if (it.role == ROLE_USER) "사용자: " else "AI: ") + it.content
+        }
+        if (pinned.isNotEmpty()) summary = summary.orEmpty() + "\n\n[사용자가 고정한 메시지]\n" + pinned
+
+        return HistoryContext(summary, mergeTurns(toAiMessages(pending)))
+    }
+
+    /** Some servers refuse two turns of the same side in a row, which leaving messages out can cause. */
+    private fun mergeTurns(messages: List<AiMessage>): List<AiMessage> = messages.fold(emptyList()) { done, next ->
+        val last = done.lastOrNull()
+        if (last?.role != next.role) done + next
+        else done.dropLast(1) + last.copy(text = last.text + "\n\n" + next.text, images = last.images + next.images)
     }
 
     private suspend fun summarize(previous: String?, messages: List<MessageEntity>, model: String?): String? {
@@ -922,7 +1082,10 @@ class ChatViewModel(
                     if (content.isNotBlank()) {
                         if (isNotEmpty()) append("\n\n")
                         append("### 첨부 파일: ${file.displayName}\n")
-                        append(Prompts.fenced(content))
+                        append(Prompts.fenced(content.take(AttachmentStore.MAX_CHAT_CHARS)))
+                        if (content.length > AttachmentStore.MAX_CHAT_CHARS) {
+                            append("\n(파일이 길어 앞 ${AttachmentStore.MAX_CHAT_CHARS}자만 보냈습니다. 전체는 ${content.length}자입니다. 뒷부분이 필요하면 사용자에게 알려 주세요.)")
+                        }
                     }
                 }
             }
@@ -986,6 +1149,9 @@ class ChatViewModel(
         /** Outlives the view model so the final draft save is not cancelled with it. */
         private val draftScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+        private const val ESTIMATE_DELAY_MS = 600L
+        private const val TOKENS_PER_IMAGE = 1100
+        private const val BYTES_PER_TOKEN = 3L
         private const val DRAFT_SAVE_DELAY_MS = 400L
 
         /** Redrawing for every token is wasted work; about 12 updates a second look smooth. */
@@ -1033,7 +1199,8 @@ class ChatViewModel(
                     aiClient = aiClient,
                     linkReader = ServiceLocator.links(),
                     webSearch = ServiceLocator.webSearch(context),
-                    drafts = ServiceLocator.drafts(context)
+                    drafts = ServiceLocator.drafts(context),
+                    usage = ServiceLocator.usage(context)
                 )
             }
         }

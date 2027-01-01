@@ -3,6 +3,7 @@ package com.dskapp.data.chat
 import android.content.Context
 import com.dskapp.data.attachment.AttachmentStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOf
 
 /** Repository over [ChatDao]; keeps ViewModels free of SQL details. */
@@ -102,6 +103,32 @@ class ChatRepository(private val dao: ChatDao, private val drafts: DraftStore? =
 
     fun observeBookmarks(): Flow<List<BookmarkItem>> = dao.observeBookmarks()
 
+    suspend fun setFolder(id: Long, folder: String?) = dao.setFolder(id, folder?.trim()?.takeIf { it.isNotEmpty() })
+
+    /** Renames a folder; null takes its threads out of it. */
+    suspend fun renameFolder(from: String, to: String?) = dao.renameFolder(from, to?.trim()?.takeIf { it.isNotEmpty() })
+
+    /** A new thread with everything up to [lastMessageId]; the original stays as it is. */
+    suspend fun branch(context: Context, conversationId: Long, lastMessageId: Long): Long? {
+        val original = dao.getConversation(conversationId) ?: return null
+        val copies = dao.getMessages(conversationId).filter { it.id <= lastMessageId && !it.isError }.map { message ->
+            val files = AttachmentCodec.decode(message.attachmentsJson).mapNotNull { AttachmentStore.copy(context, it) }
+            message.copy(attachmentsJson = AttachmentCodec.encode(files), isBookmarked = false)
+        }
+        val now = System.currentTimeMillis()
+        return dao.insertThread(
+            original.copy(title = "↳ " + original.title.removePrefix("↳ "), createdAt = now, updatedAt = now, isPinned = false, summary = null, summaryUpToId = null),
+            copies
+        )
+    }
+
+    /** The summary may hold what was just taken out of the context; it is written again when needed. */
+    suspend fun dropSummary(conversationId: Long) = dao.setSummary(conversationId, "", 0L)
+
+    suspend fun setMessagePinned(messageId: Long, pinned: Boolean) = dao.setMessagePinned(messageId, pinned)
+
+    suspend fun setExcluded(messageId: Long, excluded: Boolean) = dao.setExcluded(messageId, excluded)
+
     suspend fun setModel(id: Long, model: String?) = dao.setModel(id, model?.takeIf { it.isNotBlank() })
 
     suspend fun setSummary(id: Long, summary: String, upToId: Long) = dao.setSummary(id, summary, upToId)
@@ -129,46 +156,49 @@ class ChatRepository(private val dao: ChatDao, private val drafts: DraftStore? =
     }
 
     /** Live search over titles and message bodies. Blank queries return nothing. */
+    /** Threads that hold every word of [query], in the title or in any message. */
     fun search(query: String): Flow<List<ConversationEntity>> {
-        val trimmed = query.trim()
-        return if (trimmed.isEmpty()) {
-            flowOf(emptyList())
-        } else {
-            dao.searchConversations(escapeLikePattern(trimmed))
+        val words = query.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.distinct().take(6)
+        if (words.isEmpty()) return flowOf(emptyList())
+        return combine(words.map { dao.searchConversations(escapeLikePattern(it)) }) { found ->
+            found.first().filter { thread -> found.all { list -> list.any { it.id == thread.id } } }
         }
     }
 
-    /** First matching message body, used to show why a thread matched. */
-    suspend fun snippet(conversationId: Long, query: String): String? =
-        dao.findSnippet(conversationId, escapeLikePattern(query.trim()))
+    /** The place in the thread where [query], or else one of its words, appears; null when only the title matches. */
+    suspend fun snippet(conversationId: Long, query: String): String? {
+        val trimmed = query.trim()
+        for (part in listOf(trimmed) + trimmed.split(Regex("\\s+"))) {
+            if (part.isEmpty()) continue
+            val text = dao.findSnippet(conversationId, escapeLikePattern(part)) ?: continue
+            val at = text.indexOf(part, ignoreCase = true).coerceAtLeast(0)
+            return (if (at > 40) "…" else "") + text.substring((at - 40).coerceAtLeast(0), (at + 120).coerceAtMost(text.length)).replace(Regex("\\s+"), " ")
+        }
+        return null
+    }
 
     // ---------------------------------------------------------------- backup support
 
     suspend fun allConversations(): List<ConversationEntity> = dao.getAllConversations()
 
-    /** Inserts a restored thread with fresh ids; returns the new conversation id. */
-    suspend fun insertRestored(conversation: ConversationEntity, messages: List<MessageEntity>): Long {
-        return dao.insertThread(
-            conversation.copy(id = 0L, summary = null, summaryUpToId = null),
-            messages
-        )
-    }
+    /** Inserts restored threads with fresh ids: all of them or, when one fails, none. */
+    suspend fun insertRestored(threads: List<Pair<ConversationEntity, List<MessageEntity>>>) =
+        dao.insertThreads(threads.map { (conversation, messages) -> conversation.copy(id = 0L, summary = null, summaryUpToId = null) to messages })
 
     companion object Factory {
         const val NEW_CONVERSATION_TITLE = "새 대화"
         private const val WELCOME_TITLE = "DSK 스마트 시작하기"
 
-        fun create(context: Context, drafts: DraftStore? = null): ChatRepository {
-            val db = androidx.room.Room.databaseBuilder(
+        fun openDatabase(context: Context): ChatDatabase =
+            androidx.room.Room.databaseBuilder(
                 context.applicationContext,
                 ChatDatabase::class.java,
                 ChatDatabase.NAME
             ).addMigrations(
                 ChatDatabase.MIGRATION_1_2,
                 ChatDatabase.MIGRATION_2_3,
-                ChatDatabase.MIGRATION_3_4
+                ChatDatabase.MIGRATION_3_4,
+                ChatDatabase.MIGRATION_4_5
             ).build()
-            return ChatRepository(db.chatDao(), drafts)
-        }
     }
 }

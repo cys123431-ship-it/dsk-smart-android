@@ -20,8 +20,11 @@ object AttachmentStore {
 
     private const val DIR = "attachments"
 
-    /** Max characters of a text file we hand to the model (roughly 40k tokens). */
-    const val MAX_TEXT_CHARS = 120_000
+    /** Max characters of a text file a chat message hands to the model (roughly 40k tokens). */
+    const val MAX_CHAT_CHARS = 120_000
+
+    /** Max characters kept of a file; documents are written from all of it. */
+    private const val MAX_TEXT_CHARS = 3_000_000
 
     /** UTF-8 needs up to 3 bytes per Korean character; reading more than this buys nothing. */
     private const val MAX_TEXT_BYTES = MAX_TEXT_CHARS * 3
@@ -97,8 +100,25 @@ object AttachmentStore {
     }
 
     fun delete(attachment: Attachment) {
+        // The file library owns these; they stay when the chat that shows them is deleted.
+        if (isLibraryOwned(attachment)) return
         runCatching { File(attachment.localPath).delete() }
     }
+
+    /** A second copy for a branched thread, so that deleting one thread leaves the other whole. */
+    suspend fun copy(context: Context, attachment: Attachment): Attachment? = withContext(Dispatchers.IO) {
+        if (isLibraryOwned(attachment)) return@withContext attachment
+        val source = File(attachment.localPath)
+        runCatching {
+            val target = newFile(context, source.extension.ifEmpty { "bin" })
+            source.copyTo(target)
+            attachment.copy(localPath = target.absolutePath)
+        }.getOrNull()
+    }
+
+    /** A restored backup puts library files beside the other attachments; those belong to their thread. */
+    private fun isLibraryOwned(attachment: Attachment): Boolean =
+        attachment.kind == AttachmentKind.LIBRARY_FILE && File(attachment.localPath).parentFile?.name != DIR
 
     suspend fun deleteAll(attachments: List<Attachment>) = withContext(Dispatchers.IO) {
         attachments.forEach(::delete)

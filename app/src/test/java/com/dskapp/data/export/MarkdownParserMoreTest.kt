@@ -97,4 +97,41 @@ class MarkdownParserMoreTest {
             blocks
         )
     }
+
+    @Test
+    fun orderedListsKeepTheirNumbersAndNestedListsTheirLevel() {
+        val blocks = MarkdownParser.parse("3. 셋\n4. 넷\n   - 안쪽\n   - 또 안쪽\n5. 다섯")
+        assertEquals(
+            listOf(
+                MdBlock.Bullet(listOf("셋", "넷"), ordered = true, start = 3),
+                MdBlock.Bullet(listOf("안쪽", "또 안쪽"), ordered = false, level = 1),
+                MdBlock.Bullet(listOf("다섯"), ordered = true, start = 5)
+            ),
+            blocks
+        )
+    }
+
+    @Test
+    fun anIndentedLineGoesOnWithTheItemAboveIt() {
+        assertEquals(listOf(MdBlock.Bullet(listOf("첫 줄 이어지는 줄", "둘째"), false)), MarkdownParser.parse("- 첫 줄\n  이어지는 줄\n- 둘째"))
+    }
+
+    @Test
+    fun checkListsShowBoxes() {
+        assertEquals(listOf(MdBlock.Bullet(listOf("☐ 할 일", "☑ 한 일"), false)), MarkdownParser.parse("- [ ] 할 일\n- [x] 한 일"))
+    }
+
+    @Test
+    fun tableCellsMayHoldBarsAndBeEmpty() {
+        val table = MarkdownParser.parse("| | 값 |\n|---|---|\n| a \\| b | 1 |").single() as MdBlock.Table
+        assertEquals(listOf("", "값"), table.header)
+        assertEquals(listOf(listOf("a | b", "1")), table.rows)
+    }
+
+    @Test
+    fun formulasOverSeveralLinesStayOneParagraphAndCodeIsUntouched() {
+        val blocks = MarkdownParser.parse("\$\$\nx^2\n+ y^2\n\$\$\n\n```tex\n\$\$\nx^2\n\$\$\n```")
+        assertEquals("x² + y²", (blocks[0] as MdBlock.Paragraph).text.replace(Regex(" +"), " ").trim())
+        assertEquals("\$\$\nx^2\n\$\$", (blocks[1] as MdBlock.Code).code)
+    }
 }

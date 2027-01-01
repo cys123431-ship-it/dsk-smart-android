@@ -14,25 +14,35 @@ import java.util.zip.ZipOutputStream
  */
 object OoxmlZip {
 
-    fun write(target: File, entries: Map<String, String>) {
+    fun write(
+        target: File,
+        entries: Map<String, String>,
+        binary: Map<String, ByteArray> = emptyMap()
+    ) {
         target.parentFile?.mkdirs()
         val buffer = ByteArrayOutputStream()
 
         ZipOutputStream(buffer).use { zip ->
             entries.forEach { (path, content) ->
-                val bytes = content.toByteArray(Charsets.UTF_8)
-                val entry = ZipEntry(path).apply {
-                    // Fixed timestamp keeps output deterministic for tests.
-                    time = FIXED_TIME
-                    method = ZipEntry.DEFLATED
-                }
-                zip.putNextEntry(entry)
-                zip.write(bytes)
-                zip.closeEntry()
+                writeEntry(zip, path, content.toByteArray(Charsets.UTF_8))
+            }
+            binary.forEach { (path, bytes) ->
+                writeEntry(zip, path, bytes)
             }
         }
 
         target.writeBytes(buffer.toByteArray())
+    }
+
+    private fun writeEntry(zip: ZipOutputStream, path: String, bytes: ByteArray) {
+        val entry = ZipEntry(path).apply {
+            // Fixed timestamp keeps output deterministic for tests.
+            time = FIXED_TIME
+            method = ZipEntry.DEFLATED
+        }
+        zip.putNextEntry(entry)
+        zip.write(bytes)
+        zip.closeEntry()
     }
 
     private const val FIXED_TIME = 1_700_000_000_000L

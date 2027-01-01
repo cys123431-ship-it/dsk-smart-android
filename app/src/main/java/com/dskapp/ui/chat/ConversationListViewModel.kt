@@ -41,6 +41,14 @@ class ConversationListViewModel(
         viewModelScope.launch { repository.renameConversation(id, title) }
     }
 
+    fun move(id: Long, folder: String?) {
+        viewModelScope.launch { repository.setFolder(id, folder) }
+    }
+
+    fun renameFolder(from: String, to: String?) {
+        viewModelScope.launch { repository.renameFolder(from, to) }
+    }
+
     companion object {
         fun factory(repository: ChatRepository): ViewModelProvider.Factory = viewModelFactory {
             initializer { ConversationListViewModel(repository) }

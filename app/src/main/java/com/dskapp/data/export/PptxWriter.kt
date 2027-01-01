@@ -1,6 +1,7 @@
 package com.dskapp.data.export
 
 import com.dskapp.data.export.XmlEscape.text
+import kotlinx.coroutines.CancellationException
 import java.io.File
 
 /**
@@ -22,6 +23,11 @@ object PptxWriter {
     private const val MAX_TITLE_CHARS = 80
     private const val CHARS_PER_LINE = 44
 
+    private const val PICTURE_X = 609600
+    private const val PICTURE_Y = 1600200
+    private const val PICTURE_WIDTH = SLIDE_WIDTH - 1219200
+    private const val PICTURE_HEIGHT = 4114800
+
     /** A bullet/paragraph longer than this is split into several bullets, never cut. */
     private const val MAX_BULLET_CHARS = 500
 
@@ -31,8 +37,14 @@ object PptxWriter {
     private const val BODY_FONT = "Malgun Gothic"
     private const val CODE_FONT = "Courier New"
 
+    private val pngSignature = byteArrayOf(
+        0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A
+    )
+    private val jpegSignature = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte())
+
     fun write(target: File, title: String, blocks: List<MdBlock>) {
         val slides = buildSlides(title, blocks)
+        val binary = mutableMapOf<String, ByteArray>()
 
         val entries = mutableMapOf(
             "[Content_Types].xml" to contentTypes(slides.size),
@@ -49,10 +61,17 @@ object PptxWriter {
         slides.forEachIndexed { index, slide ->
             val number = index + 1
             entries["ppt/slides/slide$number.xml"] = slideXml(slide)
-            entries["ppt/slides/_rels/slide$number.xml.rels"] = slideRels()
+            val picture = slide.picture
+            if (picture == null) {
+                entries["ppt/slides/_rels/slide$number.xml.rels"] = slideRels(null)
+            } else {
+                val mediaName = "image$number.${picture.extension}"
+                binary["ppt/media/$mediaName"] = picture.bytes
+                entries["ppt/slides/_rels/slide$number.xml.rels"] = slideRels(mediaName)
+            }
         }
 
-        OoxmlZip.write(target, entries)
+        OoxmlZip.write(target, entries, binary)
     }
 
     /** One run of text on a slide; code keeps a monospace font and gets no bullet glyph. */
@@ -60,20 +79,41 @@ object PptxWriter {
         val text: String,
         val monospace: Boolean = false,
         /** Header of the table this row belongs to, repeated when the table continues. */
-        val tableHeader: Paragraph? = null
+        val tableHeader: Paragraph? = null,
+        /** How far a list item is indented. */
+        val level: Int = 0,
+        /** False for numbered items, which carry their number in the text. */
+        val hasGlyph: Boolean = true
     )
 
-    /** title + paragraph lines for one slide. */
-    private data class Slide(val title: String, val paragraphs: List<Paragraph>)
+    /** A picture and its caption, ready to be placed on a dedicated slide. */
+    private data class Picture(
+        val caption: String,
+        val bytes: ByteArray,
+        val extension: String,
+        val pixelWidth: Int,
+        val pixelHeight: Int
+    )
+
+    /** title + paragraph lines for one slide, or one picture with a caption. */
+    private data class Slide(
+        val title: String,
+        val paragraphs: List<Paragraph>,
+        val picture: Picture? = null
+    )
+
+    private sealed interface SectionItem {
+        data class Text(val paragraph: Paragraph) : SectionItem
+        data class Visual(val picture: Picture) : SectionItem
+    }
 
     /** Everything under one heading; may still need to be spread over several slides. */
-    private data class Section(val title: String, val paragraphs: List<Paragraph>)
-
+    private data class Section(val title: String, val items: List<SectionItem>)
 
     private fun buildSlides(title: String, blocks: List<MdBlock>): List<Slide> {
         val sections = mutableListOf<Section>()
         var currentTitle = title
-        var current = mutableListOf<Paragraph>()
+        var current = mutableListOf<SectionItem>()
 
         fun flush() {
             sections.add(Section(currentTitle, current.toList()))
@@ -94,11 +134,24 @@ object PptxWriter {
                 }
                 is MdBlock.Paragraph -> addText(current, MarkdownParser.stripInline(block.text))
                 is MdBlock.Quote -> addQuote(current, MarkdownParser.stripInline(block.text))
-                is MdBlock.Bullet -> block.items.forEach { item ->
-                    addText(current, MarkdownParser.stripInline(item))
+                is MdBlock.Bullet -> block.items.forEachIndexed { index, item ->
+                    val number = if (block.ordered) "${block.start + index}. " else ""
+                    addText(current, number + MarkdownParser.stripInline(item), block.level, hasGlyph = !block.ordered)
                 }
-                is MdBlock.Code -> current.addAll(codeParagraphs(block.code))
-                is MdBlock.Table -> current.addAll(tableParagraphs(block))
+                is MdBlock.Code -> current.addAll(
+                    codeParagraphs(block.code).map { SectionItem.Text(it) }
+                )
+                is MdBlock.Table -> current.addAll(
+                    tableParagraphs(block).map { SectionItem.Text(it) }
+                )
+                is MdBlock.Image -> addVisual(
+                    current,
+                    block.alt.ifBlank { "그림" }
+                ) { ExportImages.bytes(block) }
+                is MdBlock.Chart -> addVisual(
+                    current,
+                    block.chart.title.ifBlank { "차트" }
+                ) { ChartRenderer.png(block.chart) }
                 MdBlock.Rule -> Unit
             }
         }
@@ -106,34 +159,48 @@ object PptxWriter {
 
         // A chapter heading followed by its first section is a slide of its own; only the
         // document title before the first heading says nothing new.
-        val used = sections.filter { it.paragraphs.isNotEmpty() || it.title != title }
+        val used = sections.filter { it.items.isNotEmpty() || it.title != title }
         val source = if (used.isEmpty()) {
-            listOf(Section(title, listOf(Paragraph("내용이 없습니다."))))
+            listOf(Section(title, listOf(SectionItem.Text(Paragraph("내용이 없습니다.")))))
         } else {
             used
         }
         return source.flatMap { splitIntoSlides(it) }
     }
 
-    private fun addText(target: MutableList<Paragraph>, raw: String) {
-        splitLongText(raw).forEach { target.add(Paragraph(it)) }
+    private fun addText(target: MutableList<SectionItem>, raw: String, level: Int = 0, hasGlyph: Boolean = true) {
+        splitLongText(raw).forEach { target.add(SectionItem.Text(Paragraph(it, level = level, hasGlyph = hasGlyph))) }
     }
 
     /** Quote marks stay on the first and the last fragment of a split quote. */
-    private fun addQuote(target: MutableList<Paragraph>, raw: String) {
+    private fun addQuote(target: MutableList<SectionItem>, raw: String) {
         val parts = splitLongText(raw)
         parts.forEachIndexed { index, part ->
             val open = if (index == 0) "“" else ""
             val close = if (index == parts.lastIndex) "”" else ""
-            target.add(Paragraph(open + part + close))
+            target.add(SectionItem.Text(Paragraph(open + part + close)))
         }
     }
 
     /** Every line of the block becomes its own monospace line, so nothing is dropped. */
     private fun codeParagraphs(code: String): List<Paragraph> =
         code.split('\n').flatMap { line ->
-            line.chunked(MAX_BULLET_CHARS).ifEmpty { listOf("") }.map { Paragraph(it, monospace = true) }
+            codeLineParts(line).map { Paragraph(it, monospace = true) }
         }
+
+    /** Cut at a fixed length, but never between the two halves of an emoji. */
+    private fun codeLineParts(line: String): List<String> {
+        if (line.isEmpty()) return listOf("")
+        val parts = mutableListOf<String>()
+        var from = 0
+        while (from < line.length) {
+            var to = minOf(line.length, from + MAX_BULLET_CHARS)
+            if (to < line.length && line[to - 1].isHighSurrogate()) to--
+            parts += line.substring(from, to)
+            from = to
+        }
+        return parts
+    }
 
     /** Header row first, then every row; each row remembers the header for continuation slides. */
     private fun tableParagraphs(table: MdBlock.Table): List<Paragraph> {
@@ -145,36 +212,97 @@ object PptxWriter {
         return result
     }
 
+    /** Failed or unsupported pictures remain visible as their text alternative. */
+    private fun addVisual(
+        target: MutableList<SectionItem>,
+        caption: String,
+        loader: () -> ByteArray?
+    ) {
+        val picture = readBytes(loader)?.let { picture(caption, it) }
+        if (picture == null) {
+            addText(target, "[그림: $caption]")
+        } else {
+            target.add(SectionItem.Visual(picture))
+        }
+    }
+
+    private fun readBytes(loader: () -> ByteArray?): ByteArray? = try {
+        loader()?.takeIf { it.isNotEmpty() }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun picture(caption: String, bytes: ByteArray): Picture? {
+        val extension = when {
+            matchesSignature(bytes, pngSignature) -> "png"
+            matchesSignature(bytes, jpegSignature) -> "jpeg"
+            else -> return null
+        }
+        val size = try {
+            ExportImages.size(bytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
+        return Picture(
+            caption = caption,
+            bytes = bytes,
+            extension = extension,
+            pixelWidth = (size?.first ?: 1200).coerceAtLeast(1),
+            pixelHeight = (size?.second ?: 675).coerceAtLeast(1)
+        )
+    }
+
+    private fun matchesSignature(bytes: ByteArray, signature: ByteArray): Boolean =
+        bytes.size >= signature.size && signature.indices.all { bytes[it] == signature[it] }
+
     /** Splits a section over as many slides as needed, repeating table headers. */
     private fun splitIntoSlides(section: Section): List<Slide> {
-        if (section.paragraphs.isEmpty()) return listOf(Slide(section.title, emptyList()))
+        if (section.items.isEmpty()) return listOf(Slide(section.title, emptyList()))
 
         val slides = mutableListOf<Slide>()
         var buffer = mutableListOf<Paragraph>()
         var first = true
         var used = 0
 
+        fun slideTitle() = if (first) section.title else section.title + CONTINUED
+
         fun emit() {
             if (buffer.isEmpty()) return
-            val slideTitle = if (first) section.title else section.title + CONTINUED
-            slides.add(Slide(slideTitle, buffer.toList()))
+            slides.add(Slide(slideTitle(), buffer.toList()))
             first = false
             buffer = mutableListOf()
         }
 
-        section.paragraphs.forEach { paragraph ->
-            val lines = lineCount(paragraph)
-            if (buffer.size >= MAX_BULLETS_PER_SLIDE || (buffer.isNotEmpty() && used + lines > MAX_LINES_PER_SLIDE)) {
-                emit()
-                used = 0
-                // A table that spills over repeats its header on the next slide.
-                paragraph.tableHeader?.let {
-                    buffer.add(it)
-                    used += lineCount(it)
+        section.items.forEach { item ->
+            when (item) {
+                is SectionItem.Visual -> {
+                    emit()
+                    used = 0
+                    slides.add(Slide(slideTitle(), emptyList(), item.picture))
+                    first = false
+                }
+                is SectionItem.Text -> {
+                    val paragraph = item.paragraph
+                    val lines = lineCount(paragraph)
+                    if (buffer.size >= MAX_BULLETS_PER_SLIDE ||
+                        (buffer.isNotEmpty() && used + lines > MAX_LINES_PER_SLIDE)
+                    ) {
+                        emit()
+                        used = 0
+                        // A table that spills over repeats its header on the next slide.
+                        paragraph.tableHeader?.let {
+                            buffer.add(it)
+                            used += lineCount(it)
+                        }
+                    }
+                    buffer.add(paragraph)
+                    used += lines
                 }
             }
-            buffer.add(paragraph)
-            used += lines
         }
         emit()
         return slides
@@ -227,6 +355,8 @@ object PptxWriter {
         append("""<Default Extension="rels" """ +
             """ContentType="application/vnd.openxmlformats-package.relationships+xml"/>""")
         append("""<Default Extension="xml" ContentType="application/xml"/>""")
+        append("""<Default Extension="png" ContentType="image/png"/>""")
+        append("""<Default Extension="jpeg" ContentType="image/jpeg"/>""")
         append("""<Override PartName="/ppt/presentation.xml" """ +
             """ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>""")
         append("""<Override PartName="/ppt/slideMasters/slideMaster1.xml" """ +
@@ -296,12 +426,19 @@ object PptxWriter {
             """Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" """ +
             """Target="../slideMasters/slideMaster1.xml"/></Relationships>"""
 
-    private fun slideRels() =
-        """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
-            """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""" +
-            """<Relationship Id="rId1" """ +
+    private fun slideRels(mediaName: String?) = buildString {
+        append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
+        append("""<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">""")
+        append("""<Relationship Id="rId1" """ +
             """Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" """ +
-            """Target="../slideLayouts/slideLayout1.xml"/></Relationships>"""
+            """Target="../slideLayouts/slideLayout1.xml"/>""")
+        if (mediaName != null) {
+            append("""<Relationship Id="rId2" """ +
+                """Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" """ +
+                """Target="../media/$mediaName"/>""")
+        }
+        append("</Relationships>")
+    }
 
     /** Minimal but valid empty layout: only the required placeholder shapes. */
     private fun slideLayout() =
@@ -362,7 +499,7 @@ object PptxWriter {
             """<a:solidFill><a:schemeClr val="phClr"/></a:solidFill></a:bgFillStyleLst>""" +
             """</a:fmtScheme></a:themeElements></a:theme>"""
 
-    /** One slide: a title box plus a bulleted content box, drawn directly on a blank layout. */
+    /** One slide: a title box plus either a bulleted content box or a centred picture. */
     private fun slideXml(slide: Slide): String {
         val titleBox = textBox(
             id = 2,
@@ -372,14 +509,25 @@ object PptxWriter {
             anchor = "b"
         )
 
-        val bodyBox = textBox(
-            id = 3,
-            name = "내용",
-            x = 609600, y = 1600200, cx = SLIDE_WIDTH - 1219200, cy = SLIDE_HEIGHT - 2057400,
-            // PowerPoint repairs files whose text box has no paragraph at all.
-            paragraphs = slide.paragraphs.map { bulletParagraph(it) }.ifEmpty { listOf("<a:p/>") },
-            anchor = "t"
-        )
+        val picture = slide.picture
+        val content = if (picture == null) {
+            textBox(
+                id = 3,
+                name = "내용",
+                x = 609600, y = 1600200, cx = SLIDE_WIDTH - 1219200, cy = SLIDE_HEIGHT - 2057400,
+                // PowerPoint repairs files whose text box has no paragraph at all.
+                paragraphs = slide.paragraphs.map { bulletParagraph(it) }.ifEmpty { listOf("<a:p/>") },
+                anchor = "t"
+            )
+        } else {
+            pictureShape(3, picture) + textBox(
+                id = 4,
+                name = "설명",
+                x = 609600, y = 5943600, cx = SLIDE_WIDTH - 1219200, cy = 457200,
+                paragraphs = listOf(captionParagraph(picture.caption)),
+                anchor = "t"
+            )
+        }
 
         return """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""" +
             """<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" """ +
@@ -389,8 +537,29 @@ object PptxWriter {
             """<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>""" +
             """<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/>""" +
             """<a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>""" +
-            titleBox + bodyBox +
+            titleBox + content +
             """</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sld>"""
+    }
+
+    /** Fits the whole picture into the available area without changing its aspect ratio. */
+    private fun pictureShape(id: Int, picture: Picture): String {
+        val scale = minOf(
+            PICTURE_WIDTH.toDouble() / picture.pixelWidth,
+            PICTURE_HEIGHT.toDouble() / picture.pixelHeight
+        )
+        val width = (picture.pixelWidth * scale).toLong()
+            .coerceIn(1L, PICTURE_WIDTH.toLong()).toInt()
+        val height = (picture.pixelHeight * scale).toLong()
+            .coerceIn(1L, PICTURE_HEIGHT.toLong()).toInt()
+        val x = PICTURE_X + (PICTURE_WIDTH - width) / 2
+        val y = PICTURE_Y + (PICTURE_HEIGHT - height) / 2
+
+        return """<p:pic><p:nvPicPr>""" +
+            """<p:cNvPr id="$id" name="그림" descr="${text(picture.caption)}"/>""" +
+            """<p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>""" +
+            """<p:blipFill><a:blip r:embed="rId2"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>""" +
+            """<p:spPr><a:xfrm><a:off x="$x" y="$y"/><a:ext cx="$width" cy="$height"/></a:xfrm>""" +
+            """<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>"""
     }
 
     /** Wraps paragraphs into a non-autofit text box shape. */
@@ -421,6 +590,13 @@ object PptxWriter {
             """<a:latin typeface="$BODY_FONT"/><a:ea typeface="$BODY_FONT"/></a:rPr>""" +
             """<a:t>${text(raw)}</a:t></a:r></a:p>"""
 
+    private fun captionParagraph(raw: String): String =
+        """<a:p><a:pPr algn="ctr"><a:buNone/></a:pPr>""" +
+            """<a:r><a:rPr lang="ko-KR" sz="1200">""" +
+            """<a:solidFill><a:srgbClr val="1E293B"/></a:solidFill>""" +
+            """<a:latin typeface="$BODY_FONT"/><a:ea typeface="$BODY_FONT"/></a:rPr>""" +
+            """<a:t>${text(raw)}</a:t></a:r></a:p>"""
+
     /** DrawingML fixes the child order: a:spcBef must precede a:buChar/a:buNone. */
     private fun bulletParagraph(paragraph: Paragraph): String {
         val size = if (paragraph.monospace) 1400 else 1800
@@ -429,8 +605,8 @@ object PptxWriter {
             """<a:pPr marL="285750"><a:spcBef><a:spcPts val="300"/></a:spcBef>""" +
                 """<a:buNone/></a:pPr>"""
         } else {
-            """<a:pPr marL="285750" indent="-285750"><a:spcBef><a:spcPts val="600"/></a:spcBef>""" +
-                """<a:buChar char="•"/></a:pPr>"""
+            """<a:pPr marL="${285750 * (paragraph.level.coerceIn(0, 6) + 1)}" indent="-285750"><a:spcBef><a:spcPts val="600"/></a:spcBef>""" +
+                (if (paragraph.hasGlyph) """<a:buChar char="•"/></a:pPr>""" else """<a:buNone/></a:pPr>""")
         }
         return "<a:p>$pPr" +
             """<a:r><a:rPr lang="ko-KR" sz="$size">""" +
@@ -439,4 +615,3 @@ object PptxWriter {
             """<a:t>${text(paragraph.text)}</a:t></a:r></a:p>"""
     }
 }
-

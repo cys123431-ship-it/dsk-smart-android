@@ -13,6 +13,7 @@ data class ModelEntry(val id: String, val meta: JsonObject? = null)
 data class ModelListing(
     val chat: List<String>, // chat-capable ids, sorted case-insensitively, distinct
     val all: List<String>,  // every id the server listed, sorted, distinct
+    val infos: List<ModelInfo> = emptyList()
 ) {
     val hiddenCount: Int get() = all.size - chat.size
 }
@@ -106,7 +107,8 @@ object ModelCatalog {
             .map { it.id }
             .distinct()
             .sortedWith(String.CASE_INSENSITIVE_ORDER)
-        return ModelListing(chat = chat, all = all)
+        val infos = entries.distinctBy { it.id }.map(ModelInspector::inspect).sortedBy { it.id.lowercase() }
+        return ModelListing(chat = chat, all = all, infos = infos)
     }
 
     /** Whether [id] (with optional provider [meta]) can be used for chat. */

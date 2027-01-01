@@ -1,6 +1,9 @@
 package com.dskapp.data.ai
 
 import com.dskapp.data.search.SearchProtocol
+import com.dskapp.data.tools.ToolCall
+import com.dskapp.data.tools.ToolProtocol
+import com.dskapp.data.tools.ToolSpec
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
@@ -13,6 +16,8 @@ data class AnswerRequest(
     val options: RequestOptions = RequestOptions(),
     val autoContinue: Boolean = true,
     val searchEnabled: Boolean = false,
+    /** Tools the model may ask for; [system] must explain them. */
+    val tools: List<ToolSpec> = emptyList(),
     /** Text of a stored answer that was cut off and is now written on. */
     val continueFrom: String = ""
 )
@@ -41,6 +46,8 @@ class AnswerSession(
     private val ai: AiClient,
     /** Returns the message that carries the results back to the model. */
     private val search: suspend (queries: List<String>, finalRound: Boolean) -> String = { _, _ -> "" },
+    /** Runs tool calls and returns the message that carries the results back. */
+    private val callTools: suspend (calls: List<ToolCall>, finalRound: Boolean) -> String = { _, _ -> "" },
     private val now: () -> Long = System::currentTimeMillis,
     private val pause: suspend (Long) -> Unit = { delay(it) }
 ) {
@@ -52,6 +59,7 @@ class AnswerSession(
     private val roundThought = StringBuilder()
     private val thoughts = mutableListOf<String>()
     private var holdSearch = false
+    private var toolNames = emptySet<String>()
     private var status: String? = null
     private var usage: TokenUsage? = null
     private var report: StreamReport? = null
@@ -68,12 +76,14 @@ class AnswerSession(
             val raw: String
             val thinking: List<String>
             val hold: Boolean
+            val tools: Set<String>
             val base: AnswerSnapshot
             synchronized(lock) {
                 before = done
                 raw = round.toString()
                 thinking = thoughts + roundThought.toString()
                 hold = holdSearch && before.isEmpty()
+                tools = toolNames
                 val start = startedAt
                 base = AnswerSnapshot(
                     text = "",
@@ -87,7 +97,8 @@ class AnswerSession(
                     durationMs = if (start == null) 0 else (endedAt ?: now()) - start
                 )
             }
-            val (inlineThought, answer) = ThinkTags.split(raw)
+            val (inlineThought, whole) = ThinkTags.split(raw)
+            val answer = if (tools.isEmpty()) whole else ToolProtocol.visible(whole, tools)
             val text = if (hold && SearchProtocol.mayBeRequest(answer)) "" else Continuation.merge(before, answer)
             return base.copy(text = text, reasoning = joinThoughts(thinking + inlineThought.orEmpty()))
         }
@@ -96,6 +107,7 @@ class AnswerSession(
         synchronized(lock) {
             done = request.continueFrom
             holdSearch = request.searchEnabled
+            toolNames = request.tools.map { it.name }.toSet()
             startedAt = now()
         }
         try {
@@ -114,7 +126,9 @@ class AnswerSession(
             }
         }
         synchronized(lock) {
-            done = (if (request.searchEnabled) SearchProtocol.stripRequests(done) else done).trimEnd()
+            if (request.searchEnabled) done = SearchProtocol.stripRequests(done)
+            if (toolNames.isNotEmpty()) done = ToolProtocol.visible(done, toolNames)
+            done = done.trimEnd()
         }
         onChange()
         return snapshot
@@ -123,6 +137,8 @@ class AnswerSession(
     private suspend fun answer(request: AnswerRequest, onChange: () -> Unit) {
         var messages = request.messages
         var searches = 0
+        var toolRounds = 0
+        val toolTitles = request.tools.associate { it.name to it.title }
         var breaks = 0
         var continuing = request.continueFrom.isNotBlank()
 
@@ -159,6 +175,25 @@ class AnswerSession(
                 if (answer.isNotBlank() && SearchProtocol.mayBeRequest(answer)) {
                     searches++
                     endRound("")
+                    continue
+                }
+            }
+
+            if (toolTitles.isNotEmpty() && before.isEmpty() && failure == null && toolRounds < ToolProtocol.MAX_ROUNDS) {
+                val calls = ToolProtocol.parse(answer, toolTitles.keys)
+                val cutOff = calls == null && ToolProtocol.isCutOff(answer, toolTitles.keys)
+                if (calls != null || cutOff) {
+                    toolRounds++
+                    val said = ToolProtocol.visible(answer, toolTitles.keys)
+                    endRound("")
+                    synchronized(lock) {
+                        // What the model said on the way is kept with its thoughts.
+                        if (said.isNotBlank()) thoughts += said
+                        status = calls?.let { "🔧 ${it.map { call -> toolTitles[call.name] }.distinct().joinToString(", ")} 실행 중…" }
+                    }
+                    onChange()
+                    val results = if (calls == null) ToolProtocol.CUT_OFF else callTools(calls, toolRounds == ToolProtocol.MAX_ROUNDS)
+                    messages = messages + AiMessage(AiRole.ASSISTANT, answer.trim()) + AiMessage(AiRole.USER, results)
                     continue
                 }
             }

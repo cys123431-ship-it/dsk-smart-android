@@ -39,5 +39,7 @@ data class StreamReport(
     val maxTokensLimitedByServer: Boolean = false,
     /** Raw finish_reason / incomplete reason. */
     val providerReason: String? = null,
-    val receivedChars: Int = 0
+    val receivedChars: Int = 0,
+    /** Model key that really answered; null when it is the one that was asked. */
+    val answeredBy: String? = null
 )

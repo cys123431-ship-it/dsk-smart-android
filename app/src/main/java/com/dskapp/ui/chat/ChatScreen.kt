@@ -72,9 +72,13 @@ import com.dskapp.data.chat.ConversationEntity
 import com.dskapp.data.export.ExportFormat
 import com.dskapp.data.export.ExportService
 import com.dskapp.ui.components.ChatComposer
-import com.dskapp.ui.components.ModelMenuItems
+import com.dskapp.data.settings.ServerPresets
+import com.dskapp.ui.components.ModelPickerSheet
 import com.dskapp.ui.components.modelLabel
+import com.dskapp.ui.video.MediaPlayerDialog
+import com.dskapp.ui.voice.VoiceChat
 import com.dskapp.ui.voice.VoiceInputController
+import kotlinx.coroutines.flow.map
 import java.io.File
 import kotlinx.coroutines.launch
 
@@ -102,7 +106,12 @@ fun ChatScreen(
     startAction: StartAction? = null,
     onStartActionHandled: () -> Unit = {},
     onOpenBookmarks: () -> Unit = {},
-    onOpenSchedule: () -> Unit = {}
+    onOpenSchedule: () -> Unit = {},
+    onOpenTools: () -> Unit = {},
+    folders: FolderActions = FolderActions(),
+    onMakeDocument: (request: String) -> Unit = {},
+    onSpeechFile: (text: String) -> Unit = {},
+    onOpenMedia: (Uri) -> Unit = {}
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -195,6 +204,34 @@ fun ChatScreen(
         cameraCapture = null
     }
 
+    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(onOpenMedia) }
+
+    var playing by remember { mutableStateOf<Attachment?>(null) }
+    playing?.let { file ->
+        MediaPlayerDialog(file.localPath, file.displayName, file.mimeType, onDismiss = { playing = null })
+    }
+
+    var voiceChat by remember { mutableStateOf(false) }
+    if (voiceChat) {
+        VoiceChat(
+            state = state,
+            reader = speechReader,
+            onSay = { text -> viewModel.onInputChange(text); viewModel.send() },
+            onStopAnswer = viewModel::stopGenerating,
+            onClose = { voiceChat = false }
+        )
+    }
+
+    // Reads answers that finish while this screen is open, not the ones already there.
+    val readAnswers by remember { ServiceLocator.settings(context) }.state.map { it.readAnswers }.collectAsStateWithLifecycle(false)
+    var wasSending by remember(state.conversationId) { mutableStateOf(false) }
+    LaunchedEffect(state.conversationId, state.isSending) {
+        val finished = wasSending && !state.isSending
+        wasSending = state.isSending
+        val last = state.messages.lastOrNull()
+        if (finished && readAnswers && !voiceChat && last != null && last.isExportable) speechReader.speak(last.id, last.content)
+    }
+
     val pickCamera: () -> Unit = {
         val capture = createCameraCapture(context)
         if (capture != null) {
@@ -227,7 +264,14 @@ fun ChatScreen(
             snackbarHostState = snackbarHostState,
             onOpenDrawer = onOpenDrawer,
             onNewChat = onNewChat,
-            onAttachmentClick = { attachment -> openAttachment(context, attachment) },
+            onAttachmentClick = { attachment ->
+                if (attachment.mimeType.startsWith("audio/") || attachment.mimeType.startsWith("video/")) {
+                    speechReader.stop()
+                    playing = attachment
+                } else {
+                    openAttachment(context, attachment)
+                }
+            },
             onPickImage = {
                 imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
             },
@@ -235,6 +279,8 @@ fun ChatScreen(
                 filePicker.launch(DOCUMENT_MIME_TYPES)
             },
             onPickCamera = pickCamera,
+            onPickMedia = { mediaPicker.launch(arrayOf("audio/*", "video/*")) },
+            onVoiceChat = { voiceChat = true },
             isListening = isListening,
             onToggleVoice = toggleVoice,
             onOpenSearch = onOpenSearch,
@@ -242,6 +288,14 @@ fun ChatScreen(
             onCommand = { command -> viewModel.onInputChange(CommandApplier.apply(command.prompt, state.input)) },
             speakingId = speakingId,
             onSpeak = { message -> speechReader.speak(message.id, message.content) },
+            actions = MessageActions(
+                onPin = viewModel::togglePinned,
+                onExclude = viewModel::toggleExcluded,
+                onBranch = { id -> viewModel.branchFrom(id, onSelectConversation) },
+                onQuote = viewModel::quote,
+                onMakeDocument = onMakeDocument,
+                onSpeechFile = onSpeechFile
+            ),
             modifier = modifier
         )
     }
@@ -259,7 +313,9 @@ fun ChatScreen(
                 onOpenSearch = onOpenSearch,
                 modifier = Modifier.width(300.dp),
                 onOpenBookmarks = onOpenBookmarks,
-                onOpenSchedule = onOpenSchedule
+                onOpenSchedule = onOpenSchedule,
+                onOpenTools = onOpenTools,
+                folders = folders
             )
             chat(
                 null,
@@ -304,7 +360,12 @@ fun ChatScreen(
                     onOpenSchedule = {
                         scope.launch { drawerState.close() }
                         onOpenSchedule()
-                    }
+                    },
+                    onOpenTools = {
+                        scope.launch { drawerState.close() }
+                        onOpenTools()
+                    },
+                    folders = folders
                 )
             }
         }
@@ -366,6 +427,8 @@ internal fun ChatScaffold(
     onAttachmentClick: (Attachment) -> Unit,
     onPickImage: () -> Unit,
     onPickCamera: () -> Unit,
+    onPickMedia: () -> Unit = {},
+    onVoiceChat: () -> Unit = {},
     onPickFile: () -> Unit,
     onOpenSearch: () -> Unit,
     isListening: Boolean = false,
@@ -374,6 +437,7 @@ internal fun ChatScaffold(
     onCommand: (PromptCommand) -> Unit = {},
     speakingId: Long? = null,
     onSpeak: (ChatMessage) -> Unit = {},
+    actions: MessageActions? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -448,6 +512,8 @@ internal fun ChatScaffold(
                 onRemoveAttachment = viewModel::removePendingAttachment,
                 onPickImage = onPickImage,
                 onPickCamera = onPickCamera,
+                onPickMedia = onPickMedia,
+                onVoiceChat = onVoiceChat,
                 onPickFile = onPickFile,
                 isImporting = state.isImporting,
                 canSend = state.canSend,
@@ -456,7 +522,8 @@ internal fun ChatScaffold(
                 commands = commands,
                 onCommand = onCommand,
                 agentMode = state.agentMode,
-                onToggleAgent = viewModel::toggleAgentMode
+                onToggleAgent = viewModel::toggleAgentMode,
+                estimate = state.estimate
             )
         }
     ) { padding ->
@@ -470,11 +537,14 @@ internal fun ChatScaffold(
             onSpeak = onSpeak,
             onToggleBookmark = viewModel::toggleBookmark,
             onContinue = viewModel::continueAnswer,
+            actions = actions,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
         )
     }
+
+    state.toolRequest?.let { ToolRequestDialog(it, viewModel::decideTool) }
 
     if (showOptions) {
         ThreadOptionsSheet(
@@ -482,6 +552,7 @@ internal fun ChatScaffold(
             defaultEffort = state.defaultEffort,
             defaultMaxTokens = state.defaultMaxOutputTokens,
             onChange = viewModel::setOptions,
+            onModel = viewModel::setThreadModel,
             onDismiss = { showOptions = false }
         )
     }
@@ -531,7 +602,7 @@ private fun ThreadModelPicker(state: ChatUiState, onSelect: (String?) -> Unit, o
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = state.activeModel.substringAfterLast('/'),
+                text = ServerPresets.shortName(state.activeModel),
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -544,26 +615,16 @@ private fun ThreadModelPicker(state: ChatUiState, onSelect: (String?) -> Unit, o
                 modifier = Modifier.size(16.dp)
             )
         }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-            // Bounded height: the server may list 100+ models, and an unconstrained menu
-            // would run off the screen. Past this the menu scrolls.
-            modifier = Modifier.heightIn(max = MODEL_MENU_MAX_HEIGHT)
-        ) {
-            ModelMenuItems(
-                models = state.knownModels,
-                selected = state.threadModel,
-                onSelect = { model ->
-                    onSelect(model)
-                    expanded = false
-                },
-                defaultLabel = "기본 모델 (${state.defaultModel.substringAfterLast('/')})",
-                labelFor = { modelLabel(it, it, state.unavailableModels) }
-            )
-        }
+    }
+    if (expanded) {
+        ModelPickerSheet(
+            title = "이 대화의 모델",
+            selected = state.threadModel,
+            onSelect = onSelect,
+            onDismiss = { expanded = false },
+            defaultLabel = "기본 모델 (${ServerPresets.shortName(state.defaultModel)})",
+            showAuto = true
+        )
     }
 }
 
-/** Cap for the model menu; taller than this would be hard to reach on a phone. */
-private val MODEL_MENU_MAX_HEIGHT = 320.dp

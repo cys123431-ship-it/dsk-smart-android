@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import com.dskapp.data.ai.ReasoningEffort
 import com.dskapp.data.ai.userText
 import com.dskapp.data.chat.AnswerMeta
+import com.dskapp.data.settings.ServerPresets
 import java.util.Locale
 import kotlinx.coroutines.launch
 
@@ -56,6 +57,13 @@ fun answerFooterText(
         ?.let { ReasoningEffort.fromWire(it) }
         ?.let { parts += "추론 ${it.label}" }
 
+    meta?.insteadOf?.let { asked ->
+        // Silence here would let an answer pass as the chosen model's.
+        val answered = ServerPresets.shortName(meta.model)
+        parts += if (asked == ServerPresets.AUTO_MODEL) "자동으로 고른 모델 $answered"
+        else "${ServerPresets.shortName(asked)} 대신 $answered"
+    }
+
     return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
 }
 
@@ -67,10 +75,11 @@ fun answerDetailsText(
 ): String {
     val lines = mutableListOf<String>()
 
-    val modelName = meta.model.substringAfterLast('/')
+    val modelName = ServerPresets.shortName(meta.model)
     if (modelName.isNotBlank()) {
         lines += "모델: $modelName"
     }
+    meta.insteadOf?.let { lines += "처음 고른 모델: ${ServerPresets.shortName(it)}" }
 
     lines += "종료 사유: ${meta.stopReason.userText}"
 

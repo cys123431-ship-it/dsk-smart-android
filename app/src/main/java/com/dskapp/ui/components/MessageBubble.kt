@@ -57,6 +57,9 @@ import androidx.compose.ui.unit.dp
 import com.dskapp.data.chat.Attachment
 import com.dskapp.data.chat.AttachmentKind
 import com.dskapp.ui.chat.ChatMessage
+import com.dskapp.ui.chat.MessageActions
+import com.dskapp.ui.chat.MessageMarks
+import com.dskapp.ui.chat.MessageMenu
 import kotlinx.coroutines.launch
 
 /**
@@ -83,7 +86,8 @@ fun MessageBubble(
     onSpeak: () -> Unit = {},
     onToggleBookmark: () -> Unit = {},
     canContinue: Boolean = false,
-    onContinue: () -> Unit = {}
+    onContinue: () -> Unit = {},
+    actions: MessageActions? = null
 ) {
     if (message.isUser) {
         UserTurn(
@@ -91,7 +95,8 @@ fun MessageBubble(
             modifier = modifier,
             onAttachmentClick = onAttachmentClick,
             canEdit = canEdit,
-            onEdit = onEdit
+            onEdit = onEdit,
+            actions = actions
         )
     } else {
         AssistantTurn(
@@ -105,7 +110,8 @@ fun MessageBubble(
             onSpeak = onSpeak,
             onToggleBookmark = onToggleBookmark,
             canContinue = canContinue,
-            onContinue = onContinue
+            onContinue = onContinue,
+            actions = actions
         )
     }
 }
@@ -117,7 +123,8 @@ private fun UserTurn(
     modifier: Modifier,
     onAttachmentClick: (Attachment) -> Unit,
     canEdit: Boolean,
-    onEdit: (String) -> Unit
+    onEdit: (String) -> Unit,
+    actions: MessageActions?
 ) {
     var editing by rememberSaveable(message.id) { mutableStateOf(false) }
 
@@ -125,6 +132,7 @@ private fun UserTurn(
         modifier = modifier.fillMaxWidth(),
         horizontalAlignment = Alignment.End
     ) {
+        MessageMarks(message)
         if (message.attachments.isNotEmpty()) {
             // Wraps onto more lines: a PDF can add several page images at once.
             FlowRow(
@@ -173,6 +181,7 @@ private fun UserTurn(
                         onClick = { editing = true }
                     )
                 }
+                if (actions != null && message.id > 0 && message.content.isNotBlank()) MessageMenu(message, actions)
             }
         }
     }
@@ -202,7 +211,8 @@ private fun AssistantTurn(
     onSpeak: () -> Unit,
     onToggleBookmark: () -> Unit,
     canContinue: Boolean,
-    onContinue: () -> Unit
+    onContinue: () -> Unit,
+    actions: MessageActions?
 ) {
     var showDetails by rememberSaveable(message.id) { mutableStateOf(false) }
     if (showDetails && message.meta != null) {
@@ -234,6 +244,7 @@ private fun AssistantTurn(
         Spacer(Modifier.width(10.dp))
 
         Column(modifier = Modifier.weight(1f)) {
+            MessageMarks(message)
             if (!message.reasoning.isNullOrBlank()) {
                 ReasoningBlock(
                     messageId = message.id,
@@ -323,6 +334,7 @@ private fun AssistantTurn(
                             onClick = onRegenerate
                         )
                     }
+                    if (actions != null && message.id > 0 && !message.isError) MessageMenu(message, actions)
                 }
                 // Its own line: with time, cost and effort it no longer fits beside the icons.
                 if (usageText != null) {
@@ -479,7 +491,12 @@ fun AttachmentChip(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = if (attachment.kind == AttachmentKind.IMAGE) "🖼" else "📄",
+                text = when {
+                    attachment.mimeType.startsWith("image/") -> "🖼"
+                    attachment.mimeType.startsWith("audio/") -> "🔊"
+                    attachment.mimeType.startsWith("video/") -> "🎬"
+                    else -> "📄"
+                },
                 style = MaterialTheme.typography.bodyMedium
             )
             Spacer(Modifier.width(6.dp))

@@ -24,7 +24,23 @@ data class ScheduledTask(
     /** Run through the phone agent (open apps, scroll, read only) instead of a plain AI request. */
     val usePhoneAgent: Boolean = false,
     /** EffortChoice id; null follows the app setting. */
-    val effort: String? = null
+    val effort: String? = null,
+    /** 1 = every week, 2 = every other week counted from [startDay]. */
+    val everyWeeks: Int = 1,
+    /** Runs again every so many hours until midnight; null runs once a day. */
+    val everyHours: Int? = null,
+    /** First and last day as epoch days in Korea; null has no limit. */
+    val startDay: Long? = null,
+    val endDay: Long? = null,
+    /** The task switches itself off after this many runs; 1 is "only once". */
+    val maxRuns: Int? = null,
+    val runCount: Int = 0,
+    val onlyOnWifi: Boolean = false,
+    val onlyWhenCharging: Boolean = false,
+    /** Checked by the model; when it is not met nothing is stored and no notification is shown. */
+    val condition: String = "",
+    /** Further attempts after a failure, some minutes apart. */
+    val retries: Int = 2
 ) {
     companion object {
         val ALL_DAYS: Set<Int> = (1..7).toSet()

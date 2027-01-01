@@ -50,6 +50,7 @@ fun ChatContent(
     onSpeak: (ChatMessage) -> Unit = {},
     onToggleBookmark: (Long) -> Unit = {},
     onContinue: () -> Unit = {},
+    actions: MessageActions? = null,
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -97,7 +98,8 @@ fun ChatContent(
                         onContinue = onContinue,
                         isSpeaking = message.id == speakingId,
                         onSpeak = { onSpeak(message) },
-                        onToggleBookmark = { onToggleBookmark(message.id) }
+                        onToggleBookmark = { onToggleBookmark(message.id) },
+                        actions = actions
                     )
                 }
             }

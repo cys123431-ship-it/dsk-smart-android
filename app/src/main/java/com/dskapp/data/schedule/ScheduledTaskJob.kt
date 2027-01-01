@@ -39,12 +39,22 @@ class ScheduledTaskJob : JobService() {
                 jobFinished(params, false)
                 return@launch
             }
-            ScheduledTaskRunner.run(applicationContext, taskId)
+            val attempt = params.extras.getInt(EXTRA_ATTEMPT, 0)
+            // The phone agent may already have done part of its work, so it is never started again by itself.
+            val mayRetry = attempt < task.retries && !task.usePhoneAgent
+            ScheduledTaskRunner.run(applicationContext, taskId, keepFailure = !mayRetry)
                 .onSuccess { outcome ->
                     repository.markRun(taskId, System.currentTimeMillis(), null, outcome.conversationId)
-                    ScheduleNotifier.notifyResult(applicationContext, task.copy(conversationId = outcome.conversationId), outcome)
+                    if (outcome.conditionMet) {
+                        ScheduleNotifier.notifyResult(applicationContext, task.copy(conversationId = outcome.conversationId), outcome)
+                    }
                 }
                 .onFailure { error ->
+                    if (mayRetry && error !is CancellationException) {
+                        ErrorLog.record("schedule", "task ${task.name} failed, attempt ${attempt + 1}", error)
+                        enqueue(applicationContext, taskId, attempt + 1)
+                        return@onFailure
+                    }
                     val message = if (error is CancellationException) {
                         "안드로이드가 실행을 중간에 멈췄습니다."
                     } else {
@@ -68,17 +78,32 @@ class ScheduledTaskJob : JobService() {
     companion object {
         private const val JOB_ID_BASE = 40_000
         private const val EXTRA_TASK_ID = "task_id"
+        private const val EXTRA_ATTEMPT = "attempt"
+        private const val RETRY_MINUTES = 5L
 
-        fun enqueue(context: Context, taskId: String) {
+        /** [attempt] above 0 waits some minutes first, longer each time. */
+        fun enqueue(context: Context, taskId: String, attempt: Int = 0) {
+            val task = ScheduleRepository.get(context).get(taskId)
             val appContext = context.applicationContext
             val scheduler = appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
 
-            val jobId = JOB_ID_BASE + (taskId.hashCode() and 0x3FFFFFFF)
-            val extras = PersistableBundle().apply { putString(EXTRA_TASK_ID, taskId) }
+            val extras = PersistableBundle().apply {
+                putString(EXTRA_TASK_ID, taskId)
+                putInt(EXTRA_ATTEMPT, attempt)
+            }
+            val network = if (task?.onlyOnWifi == true) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY
+            // An expedited job accepts neither a delay nor the charging condition.
+            val plain = attempt > 0 || task?.onlyWhenCharging == true
+            // The same job number would replace, and so stop, the run that is asking for the retry.
+            val jobId = JOB_ID_BASE + ((taskId.hashCode() * 31 + attempt) and 0x3FFFFFFF)
             val builder = JobInfo.Builder(jobId, ComponentName(appContext, ScheduledTaskJob::class.java))
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setRequiredNetworkType(network)
+                .setRequiresCharging(task?.onlyWhenCharging == true)
                 .setExtras(extras)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (attempt > 0) builder.setMinimumLatency(RETRY_MINUTES * 60_000L * attempt)
+            if (plain) {
+                // Runs as soon as its conditions are met.
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 builder.setExpedited(true)
             } else {
                 builder.setOverrideDeadline(0)
@@ -88,7 +113,8 @@ class ScheduledTaskJob : JobService() {
             if (result != JobScheduler.RESULT_SUCCESS) {
                 // Expedited quota may be exhausted; a plain job is better than none.
                 val fallback = JobInfo.Builder(jobId, ComponentName(appContext, ScheduledTaskJob::class.java))
-                    .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                    .setRequiredNetworkType(network)
+                    .setRequiresCharging(task?.onlyWhenCharging == true)
                     .setExtras(extras)
                     .build()
                 runCatching { scheduler.schedule(fallback) }

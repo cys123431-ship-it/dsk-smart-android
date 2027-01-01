@@ -186,12 +186,6 @@ internal data class ChatErrorEnvelope(val error: ChatErrorBody? = null, val mess
 @Serializable
 internal data class ChatErrorBody(val message: String? = null, val type: String? = null, val code: String? = null)
 
-@Serializable
-internal data class ModelsResponse(val data: List<ModelInfo> = emptyList())
-
-@Serializable
-internal data class ModelInfo(val id: String, val ownedBy: String? = null)
-
 internal val ChatJson: Json = Json {
     ignoreUnknownKeys = true
     explicitNulls = false

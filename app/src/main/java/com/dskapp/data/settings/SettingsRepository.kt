@@ -10,6 +10,8 @@ import com.dskapp.data.ai.CapabilityMemory
 import com.dskapp.data.ai.EffortChoice
 import com.dskapp.data.ai.EffortSupport
 import com.dskapp.data.ai.ModelCatalog
+import com.dskapp.data.ai.ModelInfo
+import com.dskapp.data.ai.ModelInfoStore
 import com.dskapp.data.ai.OpenAiCompatibleClient
 import com.dskapp.data.ai.ProviderConfig
 import com.dskapp.data.ai.TokenUsage
@@ -19,8 +21,10 @@ import com.dskapp.data.search.SearchProviderType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import java.io.File
 import java.security.KeyStore
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -39,7 +43,7 @@ import java.util.Locale
  * and pulls in Tink, which is heavy to initialise. The prefs file is still excluded from
  * backup/transfer in data_extraction_rules.xml.
  */
-class SettingsRepository(context: Context) {
+class SettingsRepository(context: Context) : AiAccount {
 
     private val appContext = context.applicationContext
 
@@ -51,8 +55,15 @@ class SettingsRepository(context: Context) {
     /** Separate Keystore alias so clearing the AI key never wipes the remote secret. */
     private val remoteCipher = KeystoreCipher(REMOTE_KEY_ALIAS)
 
+    /** What each registered server's models can do. */
+    val modelInfo = ModelInfoStore(File(appContext.filesDir, "models"))
+
+    init {
+        ServerPresets.custom = readCustomServers().map(::presetOf)
+    }
+
     private val _state = MutableStateFlow(readState())
-    val state: StateFlow<AppSettings> = _state.asStateFlow()
+    override val state: StateFlow<AppSettings> = _state.asStateFlow()
 
     private val _usage = MutableStateFlow(readUsage())
 
@@ -70,6 +81,8 @@ class SettingsRepository(context: Context) {
         val settings = readState()
         val selected = modelKey?.takeIf { it.isNotBlank() } ?: settings.model
         val (serverId, model) = ServerPresets.split(selected)
+        // A thread or task may still name a server that was removed since.
+        if (ServerPresets.preset(serverId) == null) return ProviderConfig("", "", model, modelKey = selected)
         return serverConfig(serverId).copy(model = model, modelKey = selected)
     }
 
@@ -91,8 +104,134 @@ class SettingsRepository(context: Context) {
             model = "",
             apiType = server.apiType,
             // Checked when saved; a damaged value must not block every request.
-            extraParams = parseExtraParams(server.extraParams).getOrNull()
+            extraParams = parseExtraParams(server.extraParams).getOrNull(),
+            needsKey = server.needsKey
         )
+    }
+
+    // ---------------------------------------------------------------- backup
+
+    /** Settings worth moving to another phone. Keys, the PC link and phone control stay out. */
+    fun exportSettings(): Map<String, String> = buildMap {
+        for ((name, value) in prefs.all) {
+            if (!SettingsBackup.mayLeave(name) || value == null || (name != "custom_instructions" && !SettingsBackup.isHarmless(value))) continue
+            SettingsBackup.encode(value)?.let { put(name, it) }
+        }
+    }
+
+    /**
+     * Applies settings from a backup. A server that already has a key here keeps its address:
+     * otherwise a crafted backup could send the stored key to someone else's server.
+     */
+    fun importSettings(values: Map<String, String>): Int {
+        val stored = prefs.all.keys
+        val accepted = values.filter { (name, _) ->
+            SettingsBackup.mayLeave(name) && SettingsBackup.keyFor(name)?.let { it in stored } != true
+        }
+        val serversHere = readCustomServers()
+        prefs.edit {
+            for ((name, text) in accepted) {
+                when (val value = SettingsBackup.decode(text)) {
+                    is String -> putString(name, value)
+                    is Boolean -> putBoolean(name, value)
+                    is Int -> putInt(name, value)
+                    is Long -> putLong(name, value)
+                    is Float -> putFloat(name, value)
+                }
+            }
+        }
+        // Servers added on this phone stay next to the ones from the backup.
+        saveCustomServers((serversHere + readCustomServers()).distinctBy { it.id })
+        refresh()
+        return accepted.size
+    }
+
+    // ---------------------------------------------------------------- servers the user adds
+
+    private fun readCustomServers(): List<CustomServer> =
+        prefs.getString(KEY_CUSTOM_SERVERS, null)?.let {
+            runCatching { Json.decodeFromString(ListSerializer(CustomServer.serializer()), it) }.getOrNull()
+        }.orEmpty().filter { it.id.startsWith(ServerPresets.CUSTOM_PREFIX) }
+
+    private fun presetOf(server: CustomServer) = ServerPreset(
+        id = server.id,
+        name = server.name,
+        baseUrl = "",
+        apiType = ApiType.AUTO,
+        keyHint = if (server.needsKey) "API 키" else "키가 없어도 됩니다",
+        needsKey = server.needsKey
+    )
+
+    private fun saveCustomServers(servers: List<CustomServer>) {
+        prefs.edit { putString(KEY_CUSTOM_SERVERS, Json.encodeToString(ListSerializer(CustomServer.serializer()), servers)) }
+        ServerPresets.custom = servers.map(::presetOf)
+    }
+
+    /** Registers a server and returns its id. */
+    fun addServer(name: String, baseUrl: String, apiKey: String, needsKey: Boolean): String {
+        val id = ServerPresets.CUSTOM_PREFIX + System.currentTimeMillis().toString(36)
+        saveCustomServers(readCustomServers() + CustomServer(id, name.trim().ifEmpty { "내 서버" }, needsKey))
+        saveServer(id, baseUrl, apiKey, ApiType.AUTO)
+        return id
+    }
+
+    fun updateCustomServer(serverId: String, name: String, needsKey: Boolean) {
+        saveCustomServers(
+            readCustomServers().map {
+                if (it.id == serverId) it.copy(name = name.trim().ifEmpty { it.name }, needsKey = needsKey) else it
+            }
+        )
+        refresh()
+    }
+
+    /** Forgets an added server with its key and models. Threads that used it ask for another model. */
+    fun removeServer(serverId: String) {
+        if (!serverId.startsWith(ServerPresets.CUSTOM_PREFIX)) return
+        val usedByDefault = ServerPresets.split(readState().model).first == serverId
+        saveCustomServers(readCustomServers().filterNot { it.id == serverId })
+        prefs.edit {
+            prefs.all.keys.filter { it.startsWith("srv_${serverId}_") }.forEach { remove(it) }
+            if (usedByDefault) remove(KEY_MODEL)
+        }
+        modelInfo.remove(serverId)
+        updateRouting { it.without(serverId) }
+    }
+
+    fun saveServerPlan(serverId: String, plan: PlanType) {
+        prefs.edit { putString(serverPreferenceKey(serverId, "plan"), plan.name) }
+        refresh()
+    }
+
+    // ---------------------------------------------------------------- choosing models
+
+    @Synchronized
+    fun updateRouting(change: (RoutingSettings) -> RoutingSettings) {
+        val current = RoutingSettings.decode(prefs.getString(KEY_ROUTING, null))
+        val updated = change(current)
+        if (updated != current) prefs.edit { putString(KEY_ROUTING, updated.encode()) }
+        refresh()
+    }
+
+    fun infoOf(modelKey: String): ModelInfo? {
+        val (serverId, model) = ServerPresets.split(modelKey)
+        return modelInfo.find(serverId, model)
+    }
+
+    /**
+     * Cost in USD, or null when nobody stated a price. The user's own price for the model wins,
+     * then the server's, then the single price of older versions.
+     */
+    override fun costOf(modelKey: String, promptTokens: Long, completionTokens: Long): Double? {
+        val settings = state.value
+        val (serverId, _) = ServerPresets.split(modelKey)
+        val plan = settings.servers.firstOrNull { it.id == serverId }?.plan ?: PlanType.USAGE
+        if (plan != PlanType.USAGE) return 0.0
+        val own = settings.routing.prices[modelKey]
+        val info = infoOf(modelKey)
+        val input = own?.input ?: info?.priceIn
+        val output = own?.output ?: info?.priceOut
+        if (input == null && output == null) return settings.costUsd(promptTokens, completionTokens)
+        return (promptTokens * (input ?: 0.0) + completionTokens * (output ?: 0.0)) / 1_000_000.0
     }
 
     /** Extra JSON fields for every request to this server; blank removes them. */
@@ -367,6 +506,11 @@ class SettingsRepository(context: Context) {
         refresh()
     }
 
+    fun saveReadAnswers(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_READ_ANSWERS, enabled) }
+        refresh()
+    }
+
     fun saveWebSearch(enabled: Boolean) {
         prefs.edit { putBoolean(KEY_WEB_SEARCH, enabled) }
         refresh()
@@ -449,7 +593,7 @@ class SettingsRepository(context: Context) {
 
     /** Adds one call's tokens to this month's total. Called for every AI request. */
     @Synchronized
-    fun recordUsage(usage: TokenUsage) {
+    override fun recordUsage(usage: TokenUsage) {
         val month = currentMonth()
         val current = readUsage()
         val base = if (current.month == month) current else MonthlyUsage(month, 0L, 0L)
@@ -492,6 +636,10 @@ class SettingsRepository(context: Context) {
     private fun readExtraParams(serverId: String): String =
         prefs.getString(serverPreferenceKey(serverId, "extra"), null).orEmpty()
 
+    private fun readPlan(serverId: String): PlanType =
+        prefs.getString(serverPreferenceKey(serverId, "plan"), null)
+            ?.let { name -> PlanType.entries.firstOrNull { it.name == name } } ?: PlanType.USAGE
+
     private fun readServerApiType(preset: ServerPreset): ApiType =
         prefs.getString(serverPreferenceKey(preset.id, "type"), null)
             ?.let { name -> ApiType.entries.firstOrNull { it.name == name } }
@@ -526,7 +674,7 @@ class SettingsRepository(context: Context) {
             ?.takeIf { it.isNotEmpty() }
             ?: OpenAiCompatibleClient.SUGGESTED_MODELS
         // Presence checks are deliberately cheap: startup never decrypts API keys.
-        val servers = ServerPresets.ALL.map { preset ->
+        val servers = ServerPresets.registered.map { preset ->
             if (preset.id == ServerPresets.MAIN_ID) {
                 ServerState(
                     id = preset.id,
@@ -535,7 +683,8 @@ class SettingsRepository(context: Context) {
                     apiType = readServerApiType(preset),
                     hasKey = prefs.contains(KEY_API_KEY_ENC),
                     models = mainModels,
-                    extraParams = readExtraParams(preset.id)
+                    extraParams = readExtraParams(preset.id),
+                    plan = readPlan(preset.id)
                 )
             } else {
                 ServerState(
@@ -547,12 +696,14 @@ class SettingsRepository(context: Context) {
                     hasKey = prefs.contains(serverPreferenceKey(preset.id, "key_enc")),
                     models = prefs.getString(serverPreferenceKey(preset.id, "models"), null)
                         .orEmpty().split('\n').filter { it.isNotBlank() }.distinct(),
-                    extraParams = readExtraParams(preset.id)
+                    extraParams = readExtraParams(preset.id),
+                    needsKey = preset.needsKey,
+                    plan = readPlan(preset.id)
                 )
             }
         }
         val knownModels = mainModels + servers
-            .filter { it.id != ServerPresets.MAIN_ID && it.hasKey && it.baseUrl.isNotBlank() }
+            .filter { it.id != ServerPresets.MAIN_ID && it.isReady }
             .flatMap { server ->
                 server.models.map { ServerPresets.qualify(server.id, it) }
             }
@@ -573,6 +724,7 @@ class SettingsRepository(context: Context) {
             knownModels = knownModels,
             unavailableModels = prefs.getStringSet(KEY_UNAVAILABLE_MODELS, null).orEmpty().toSet(),
             autoReadLinks = prefs.getBoolean(KEY_AUTO_READ_LINKS, true),
+            readAnswers = prefs.getBoolean(KEY_READ_ANSWERS, false),
             webSearch = prefs.getBoolean(KEY_WEB_SEARCH, true),
             searchProvider = SearchProviderType.fromName(prefs.getString(KEY_SEARCH_PROVIDER, null)),
             appLock = prefs.getBoolean(KEY_APP_LOCK, false),
@@ -590,6 +742,7 @@ class SettingsRepository(context: Context) {
             remoteCwd = prefs.getString(KEY_REMOTE_CWD, null).orEmpty(),
             remoteMode = prefs.getString(KEY_REMOTE_MODE, null)?.takeIf { it.isNotBlank() } ?: "approve",
             servers = servers,
+            routing = RoutingSettings.decode(prefs.getString(KEY_ROUTING, null)),
             apiType = servers.first { it.id == ServerPresets.MAIN_ID }.apiType,
             effort = EffortChoice.fromId(prefs.getString(KEY_EFFORT, null)) ?: EffortChoice.SERVER_DEFAULT,
             maxOutputTokens = prefs.getInt(KEY_MAX_OUTPUT, 0),
@@ -640,6 +793,8 @@ class SettingsRepository(context: Context) {
         val unavailableModels: Set<String> = emptySet(),
         /** Fetch web pages for URLs in a sent message and attach their text. */
         val autoReadLinks: Boolean = true,
+        /** Reads every finished answer aloud while the chat is open. */
+        val readAnswers: Boolean = false,
         /** Let the model ask for web searches; [searchProvider] runs them. */
         val webSearch: Boolean = true,
         val searchProvider: SearchProviderType = SearchProviderType.DUCKDUCKGO,
@@ -665,7 +820,8 @@ class SettingsRepository(context: Context) {
         /** Most tokens per request; 0 = chosen by the app. */
         val maxOutputTokens: Int = 0,
         /** Ask for the rest automatically when an answer is cut off. */
-        val autoContinue: Boolean = true
+        val autoContinue: Boolean = true,
+        val routing: RoutingSettings = RoutingSettings()
     ) {
         /** Tokens to request: the thread's own limit, else the app's, where 0 means automatic. */
         fun outputTokens(conversation: Int?): Int =
@@ -676,10 +832,9 @@ class SettingsRepository(context: Context) {
                 if (servers.isEmpty()) {
                     return hasApiKey && baseUrl.isNotBlank() && model.isNotBlank()
                 }
+                if (model == ServerPresets.AUTO_MODEL) return servers.any { it.isReady }
                 val (serverId, wireModel) = ServerPresets.split(model)
-                return wireModel.isNotBlank() && servers.any {
-                    it.id == serverId && it.hasKey && it.baseUrl.isNotBlank()
-                }
+                return wireModel.isNotBlank() && servers.any { it.id == serverId && it.isReady }
             }
 
         val isRemoteConfigured: Boolean
@@ -723,6 +878,9 @@ class SettingsRepository(context: Context) {
         private const val KEY_MAX_OUTPUT = "max_output_tokens"
         private const val KEY_AUTO_CONTINUE = "auto_continue"
 
+        private const val KEY_CUSTOM_SERVERS = "custom_servers"
+        private const val KEY_ROUTING = "routing"
+
         private const val PREFS_FILE = "dsk_settings"
         private const val KEY_BASE_URL = "provider_base_url"
         private const val KEY_API_KEY_ENC = "provider_api_key_enc"
@@ -739,6 +897,7 @@ class SettingsRepository(context: Context) {
         private const val KEY_UNAVAILABLE_MODELS = "unavailable_models"
         private const val KEY_MISSING_MODEL_WARNED = "missing_model_warned"
         private const val KEY_AUTO_READ_LINKS = "auto_read_links"
+        private const val KEY_READ_ANSWERS = "read_answers"
         private const val KEY_WEB_SEARCH = "web_search"
         private const val KEY_SEARCH_PROVIDER = "search_provider"
         private const val KEY_APP_LOCK = "app_lock"

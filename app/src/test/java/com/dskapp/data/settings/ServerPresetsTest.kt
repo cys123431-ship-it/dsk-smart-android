@@ -72,4 +72,25 @@ class ServerPresetsTest {
         assertEquals(ApiType.CHAT, ServerPresets.preset("superlinked")?.apiType)
         assertNull(ServerPresets.preset("unknown"))
     }
+
+    @Test
+    fun addedServersAreKnownAndRemovedOnesNeverFallBackToTheMainServer() {
+        try {
+            ServerPresets.custom = listOf(ServerPreset("my-1", "집 컴퓨터", "http://localhost:11434/v1", ApiType.CHAT, "", needsKey = false))
+            assertEquals("my-1" to "qwen/8b", ServerPresets.split("@my-1/qwen/8b"))
+            assertEquals("[집 컴퓨터] qwen/8b", ServerPresets.display("@my-1/qwen/8b"))
+        } finally {
+            ServerPresets.custom = emptyList()
+        }
+        assertEquals("my-1" to "qwen/8b", ServerPresets.split("@my-1/qwen/8b"))
+        assertEquals("[지운 서버] qwen/8b", ServerPresets.display("@my-1/qwen/8b"))
+    }
+
+    @Test
+    fun aServerWithoutKeyIsReadyOnlyWhenItNeedsNone() {
+        val local = ServerState("my-1", "집", "http://localhost:11434/v1", ApiType.CHAT, hasKey = false, models = emptyList(), needsKey = false)
+        assertTrue(local.isReady)
+        assertEquals(false, local.copy(needsKey = true).isReady)
+        assertEquals(false, local.copy(baseUrl = "").isReady)
+    }
 }

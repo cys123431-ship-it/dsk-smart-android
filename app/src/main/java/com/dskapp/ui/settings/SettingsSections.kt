@@ -291,6 +291,22 @@ private fun CommandDialog(
     )
 }
 
+@Composable
+fun ReadAnswersSection(enabled: Boolean, onToggle: (Boolean) -> Unit) {
+    Text("음성", style = MaterialTheme.typography.titleMedium)
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text("답변을 자동으로 읽어 주기", style = MaterialTheme.typography.bodyMedium)
+            Text(
+                "답변이 끝나면 휴대폰 목소리로 읽습니다. 대화 화면을 보고 있을 때만 읽습니다.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Switch(checked = enabled, onCheckedChange = onToggle)
+    }
+}
+
 /** Toggle for letting the assistant fetch link contents included in user messages. */
 @Composable
 fun LinkSection(

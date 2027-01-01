@@ -1,6 +1,7 @@
 package com.dskapp.data.schedule
 
 import java.time.DayOfWeek
+import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.util.Locale
@@ -27,22 +28,38 @@ object ScheduleCalc {
      */
     fun nextRun(task: ScheduledTask, now: ZonedDateTime): ZonedDateTime? {
         if (!task.enabled || task.days.isEmpty()) return null
+        if (task.maxRuns != null && task.runCount >= task.maxRuns) return null
 
         val local = now.withZoneSameInstant(ZONE)
-        var candidate = local.toLocalDate()
-            .atTime(task.hour, task.minute)
-            .atZone(ZONE)
-        if (!candidate.isAfter(local)) {
-            candidate = candidate.plusDays(1)
-        }
-
-        // A week always contains a match when days is non-empty, so 8 iterations is plenty.
-        repeat(8) {
-            if (candidate.dayOfWeek.value in task.days) return candidate
-            candidate = candidate.plusDays(1)
+        val today = local.toLocalDate().toEpochDay()
+        val first = maxOf(today, task.startDay ?: today)
+        // The first matching week begins within everyWeeks weeks; one more day covers "later today is over".
+        for (day in first..first + 7L * task.everyWeeks.coerceIn(1, MAX_WEEKS) + 7) {
+            if (task.endDay != null && day > task.endDay) return null
+            if (!runsOn(task, day)) continue
+            timesOf(task).map { LocalDate.ofEpochDay(day).atStartOfDay().plusMinutes(it.toLong()).atZone(ZONE) }
+                .firstOrNull { it.isAfter(local) }?.let { return it }
         }
         return null
     }
+
+    private fun runsOn(task: ScheduledTask, day: Long): Boolean {
+        val date = LocalDate.ofEpochDay(day)
+        if (date.dayOfWeek.value !in task.days) return false
+        val every = task.everyWeeks.coerceIn(1, MAX_WEEKS)
+        // Weeks are counted from Monday, so that several days of one week belong together.
+        fun week(of: LocalDate) = Math.floorDiv(of.toEpochDay() - (of.dayOfWeek.value - 1), 7L)
+        return Math.floorMod(week(date) - week(LocalDate.ofEpochDay(task.startDay ?: 4L)), every.toLong()) == 0L
+    }
+
+    /** Minutes of the day at which the task runs. */
+    private fun timesOf(task: ScheduledTask): List<Int> {
+        val first = task.hour * 60 + task.minute
+        val step = task.everyHours?.coerceIn(1, 23) ?: return listOf(first)
+        return (first until 24 * 60 step step * 60).toList()
+    }
+
+    private const val MAX_WEEKS = 8
 
     /** Human readable schedule, e.g. "매일 08:00", "평일 07:30" or "월·수·금 18:30". */
     fun describe(task: ScheduledTask): String {
@@ -55,7 +72,15 @@ object ScheduleCalc {
             days == WEEKEND -> "주말"
             else -> days.sorted().joinToString("·") { DayOfWeek.of(it).let { d -> DAY_NAMES[d.value - 1].toString() } }
         }
-        return "$prefix $time"
+        val rhythm = if (task.everyWeeks > 1) "${task.everyWeeks}주마다 " else ""
+        val hours = task.everyHours?.let { "부터 ${it}시간마다" }.orEmpty()
+        val end = when {
+            task.maxRuns == 1 -> " · 한 번만"
+            task.maxRuns != null -> " · ${task.runCount}/${task.maxRuns}번 실행"
+            task.endDay != null -> LocalDate.ofEpochDay(task.endDay).let { " · ${it.monthValue}월 ${it.dayOfMonth}일까지" }
+            else -> ""
+        }
+        return "$rhythm$prefix $time$hours$end"
     }
 
     /** Display form such as "11월 3일 (월) 08:00". */

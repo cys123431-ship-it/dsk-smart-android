@@ -18,7 +18,13 @@ data class Attachment(
 )
 
 @Serializable
-enum class AttachmentKind { IMAGE, TEXT_FILE }
+enum class AttachmentKind {
+    IMAGE,
+    TEXT_FILE,
+
+    /** A finished file in the library, shown in an answer. The library owns it: never delete it here. */
+    LIBRARY_FILE
+}
 
 object AttachmentCodec {
 

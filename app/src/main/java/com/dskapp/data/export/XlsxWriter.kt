@@ -17,17 +17,25 @@ object XlsxWriter {
     private val invalidSheetChars = Regex("[:\\\\/?*\\[\\]]")
 
     fun write(target: File, title: String, blocks: List<MdBlock>) {
-        val tables = blocks.filterIsInstance<MdBlock.Table>()
-        val other = blocks.filterNot { it is MdBlock.Table }
+        val tables = blocks.mapNotNull { block ->
+            when (block) {
+                is MdBlock.Table -> TableSource(block, null)
+                is MdBlock.Chart -> TableSource(block.chart.asTable(), block.chart.title)
+                else -> null
+            }
+        }
+        val other = blocks.filterNot { it is MdBlock.Table || it is MdBlock.Chart }
 
         val sheets = buildList {
             add(Sheet("내용", other))
-            tables.forEachIndexed { index, table ->
-                val raw = table.header.firstOrNull()?.takeIf { it.isNotBlank() }
+            tables.forEachIndexed { index, source ->
+                val raw = source.preferredName?.takeIf { it.isNotBlank() }
+                    ?: source.table.header.firstOrNull()?.takeIf { it.isNotBlank() }
                     ?.replace(invalidSheetChars, "_")
                     ?.take(MAX_SHEET_NAME)
                     ?: "표 ${index + 1}"
-                add(Sheet(uniqueName(raw, this), listOf(table)))
+                val sanitized = raw.replace(invalidSheetChars, "_").take(MAX_SHEET_NAME)
+                add(Sheet(uniqueName(sanitized, this), listOf(source.table)))
             }
         }
 
@@ -46,6 +54,8 @@ object XlsxWriter {
     }
 
     private data class Sheet(val name: String, val blocks: List<MdBlock>)
+
+    private data class TableSource(val table: MdBlock.Table, val preferredName: String?)
 
     /** Excel compares sheet names ignoring case, so "Data" and "data" would corrupt the file. */
     private fun uniqueName(candidate: String, existing: List<Sheet>): String {
@@ -159,6 +169,8 @@ object XlsxWriter {
                     is MdBlock.Code -> block.code.split('\n').forEach { line ->
                         rows.add(listOf(line to 0))
                     }
+                    is MdBlock.Image -> rows.add(listOf("[그림: ${block.alt}]" to 0))
+                    is MdBlock.Chart -> Unit
                     MdBlock.Rule -> rows.add(listOf("" to 0))
                     is MdBlock.Table -> Unit
                 }
@@ -199,4 +211,3 @@ object XlsxWriter {
 
     private fun plain(raw: String): String = MarkdownParser.stripInline(raw)
 }
-

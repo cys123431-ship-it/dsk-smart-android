@@ -43,4 +43,34 @@ class SchemaMigrationTest {
         )
         before.forEach { (table, fields) -> assertEquals(fields, after.getValue(table).filterKeys { it in fields }) }
     }
+
+    /** Runs the migration's statements against a description of version 4 and compares with what Room expects. */
+    @Test
+    fun version5IsWhatTheMigrationMakesOfVersion4() {
+        val made = columns(4).mapValues { it.value.toMutableMap() }.toMutableMap()
+        val indices = mutableSetOf<String>()
+        ChatDatabase.MIGRATION_4_5_SQL.forEach { sql ->
+            val added = Regex("ALTER TABLE (\\w+) ADD COLUMN (\\w+) (.+)").matchEntire(sql)
+            val created = Regex("CREATE TABLE IF NOT EXISTS `(\\w+)` \\((.+)\\)").matchEntire(sql)
+            val index = Regex("CREATE INDEX IF NOT EXISTS `(\\w+)` ON .+").matchEntire(sql)
+            when {
+                added != null -> added.destructured.let { (table, name, type) -> made.getValue(table)[name] = type.replace(" DEFAULT 0", "") }
+                created != null -> made[created.groupValues[1]] = created.groupValues[2].split(", ").associate { column ->
+                    val (name, type) = Regex("`(\\w+)` (.+)").matchEntire(column)!!.destructured
+                    name to type.replace(" PRIMARY KEY AUTOINCREMENT", "")
+                }.toMutableMap()
+                index != null -> indices += index.groupValues[1]
+                else -> throw AssertionError("unknown statement: $sql")
+            }
+        }
+        assertEquals(columns(5), made)
+        assertEquals(indexNames(5) - indexNames(4), indices)
+    }
+
+    private fun indexNames(version: Int): Set<String> {
+        val file = File("schemas/com.dskapp.data.chat.ChatDatabase/$version.json")
+        return Json.parseToJsonElement(file.readText()).jsonObject.getValue("database").jsonObject.getValue("entities").jsonArray
+            .flatMap { it.jsonObject["indices"]?.jsonArray.orEmpty() }
+            .map { it.jsonObject.getValue("name").jsonPrimitive.content }.toSet()
+    }
 }

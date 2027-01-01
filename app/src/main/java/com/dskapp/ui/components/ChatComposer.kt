@@ -51,6 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.dskapp.data.ai.SendEstimate
 import com.dskapp.data.chat.Attachment
 import com.dskapp.data.commands.PromptCommand
 
@@ -74,6 +75,8 @@ fun ChatComposer(
     onRemoveAttachment: (Attachment) -> Unit,
     onPickImage: () -> Unit,
     onPickCamera: () -> Unit,
+    onPickMedia: () -> Unit,
+    onVoiceChat: () -> Unit,
     onPickFile: () -> Unit,
     isImporting: Boolean,
     canSend: Boolean,
@@ -83,6 +86,7 @@ fun ChatComposer(
     onCommand: (PromptCommand) -> Unit = {},
     agentMode: Boolean = false,
     onToggleAgent: () -> Unit = {},
+    estimate: SendEstimate? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -109,6 +113,16 @@ fun ChatComposer(
                 CommandChips(commands, onCommand)
             }
             PendingAttachments(pendingAttachments, onRemoveAttachment)
+            if (estimate != null && !agentMode) {
+                Text(
+                    text = estimate.text,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                estimate.warning?.let {
+                    Text(text = it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
             ComposerRow(
                 value = value,
                 onValueChange = onValueChange,
@@ -117,6 +131,8 @@ fun ChatComposer(
                 isSending = isSending,
                 onPickImage = onPickImage,
                 onPickCamera = onPickCamera,
+                onPickMedia = onPickMedia,
+                onVoiceChat = onVoiceChat,
                 onPickFile = onPickFile,
                 isImporting = isImporting,
                 canSend = canSend,
@@ -210,6 +226,8 @@ private fun ComposerRow(
     isSending: Boolean,
     onPickImage: () -> Unit,
     onPickCamera: () -> Unit,
+    onPickMedia: () -> Unit,
+    onVoiceChat: () -> Unit,
     onPickFile: () -> Unit,
     isImporting: Boolean,
     canSend: Boolean,
@@ -272,6 +290,20 @@ private fun ComposerRow(
                         onClick = {
                             menuExpanded = false
                             onPickFile()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("녹음·영상 (받아쓰기·편집)") },
+                        onClick = {
+                            menuExpanded = false
+                            onPickMedia()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("🎙 음성으로 대화하기") },
+                        onClick = {
+                            menuExpanded = false
+                            onVoiceChat()
                         }
                     )
                     DropdownMenuItem(
