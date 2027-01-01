@@ -4,7 +4,11 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.core.content.edit
 import com.dskapp.agent.AgentLevel
+import com.dskapp.data.ai.AiClient
 import com.dskapp.data.ai.ApiType
+import com.dskapp.data.ai.CapabilityMemory
+import com.dskapp.data.ai.EffortChoice
+import com.dskapp.data.ai.EffortSupport
 import com.dskapp.data.ai.ModelCatalog
 import com.dskapp.data.ai.OpenAiCompatibleClient
 import com.dskapp.data.ai.ProviderConfig
@@ -15,6 +19,8 @@ import com.dskapp.data.search.SearchProviderType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import java.security.KeyStore
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -83,8 +89,71 @@ class SettingsRepository(context: Context) {
             baseUrl = server.baseUrl,
             apiKey = key,
             model = "",
-            apiType = server.apiType
+            apiType = server.apiType,
+            // Checked when saved; a damaged value must not block every request.
+            extraParams = parseExtraParams(server.extraParams).getOrNull()
         )
+    }
+
+    /** Extra JSON fields for every request to this server; blank removes them. */
+    fun saveServerExtraParams(serverId: String, json: String) {
+        require(ServerPresets.preset(serverId) != null) { "알 수 없는 서버입니다." }
+        parseExtraParams(json).getOrThrow()
+        prefs.edit {
+            val key = serverPreferenceKey(serverId, "extra")
+            if (json.isBlank()) remove(key) else putString(key, json.trim())
+        }
+        refresh()
+    }
+
+    fun saveEffort(choice: EffortChoice) {
+        prefs.edit { putString(KEY_EFFORT, choice.id) }
+        refresh()
+    }
+
+    /** 0 lets the app choose; any other value is the most tokens one request may answer with. */
+    fun saveMaxOutputTokens(tokens: Int) {
+        val value = if (tokens <= 0) 0 else tokens.coerceIn(MIN_OUTPUT_TOKENS, MAX_OUTPUT_TOKENS)
+        prefs.edit { putInt(KEY_MAX_OUTPUT, value) }
+        refresh()
+    }
+
+    fun saveAutoContinue(enabled: Boolean) {
+        prefs.edit { putBoolean(KEY_AUTO_CONTINUE, enabled) }
+        refresh()
+    }
+
+    /**
+     * Limits learned from server rejections. They expire after [CAPABILITY_TTL_MS]: providers
+     * raise limits and add effort levels, and a value kept forever would hide that.
+     */
+    val capabilities: CapabilityMemory = object : CapabilityMemory {
+        override fun outputCap(modelKey: String): Int? =
+            fresh("$CAP_OUT$modelKey")?.toIntOrNull()?.takeIf { it > 0 }
+
+        override fun saveOutputCap(modelKey: String, cap: Int) = store("$CAP_OUT$modelKey", cap.toString())
+
+        override fun effort(modelKey: String): EffortSupport =
+            EffortSupport.decode(fresh("$CAP_EFFORT$modelKey"))
+
+        override fun saveEffort(modelKey: String, support: EffortSupport) =
+            store("$CAP_EFFORT$modelKey", support.encode())
+
+        private fun store(key: String, value: String) =
+            prefs.edit { putString(key, "${System.currentTimeMillis()}\n$value") }
+
+        private fun fresh(key: String): String? {
+            val saved = prefs.getString(key, null) ?: return null
+            val age = System.currentTimeMillis() - (saved.substringBefore('\n').toLongOrNull() ?: return null)
+            return saved.substringAfter('\n').takeIf { age in 0..CAPABILITY_TTL_MS }
+        }
+    }
+
+    /** Forgets everything learned, so the next request tries the full limits again. */
+    fun clearCapabilities() {
+        prefs.edit {
+            prefs.all.keys.filter { it.startsWith(CAP_OUT) || it.startsWith(CAP_EFFORT) }.forEach { remove(it) }
+        }
     }
 
     fun saveServer(serverId: String, baseUrl: String, apiKey: String, apiType: ApiType) {
@@ -420,6 +489,9 @@ class SettingsRepository(context: Context) {
     private fun serverPreferenceKey(serverId: String, suffix: String): String =
         "srv_${serverId}_$suffix"
 
+    private fun readExtraParams(serverId: String): String =
+        prefs.getString(serverPreferenceKey(serverId, "extra"), null).orEmpty()
+
     private fun readServerApiType(preset: ServerPreset): ApiType =
         prefs.getString(serverPreferenceKey(preset.id, "type"), null)
             ?.let { name -> ApiType.entries.firstOrNull { it.name == name } }
@@ -462,7 +534,8 @@ class SettingsRepository(context: Context) {
                     baseUrl = baseUrl,
                     apiType = readServerApiType(preset),
                     hasKey = prefs.contains(KEY_API_KEY_ENC),
-                    models = mainModels
+                    models = mainModels,
+                    extraParams = readExtraParams(preset.id)
                 )
             } else {
                 ServerState(
@@ -473,7 +546,8 @@ class SettingsRepository(context: Context) {
                     apiType = readServerApiType(preset),
                     hasKey = prefs.contains(serverPreferenceKey(preset.id, "key_enc")),
                     models = prefs.getString(serverPreferenceKey(preset.id, "models"), null)
-                        .orEmpty().split('\n').filter { it.isNotBlank() }.distinct()
+                        .orEmpty().split('\n').filter { it.isNotBlank() }.distinct(),
+                    extraParams = readExtraParams(preset.id)
                 )
             }
         }
@@ -516,7 +590,10 @@ class SettingsRepository(context: Context) {
             remoteCwd = prefs.getString(KEY_REMOTE_CWD, null).orEmpty(),
             remoteMode = prefs.getString(KEY_REMOTE_MODE, null)?.takeIf { it.isNotBlank() } ?: "approve",
             servers = servers,
-            apiType = servers.first { it.id == ServerPresets.MAIN_ID }.apiType
+            apiType = servers.first { it.id == ServerPresets.MAIN_ID }.apiType,
+            effort = EffortChoice.fromId(prefs.getString(KEY_EFFORT, null)) ?: EffortChoice.SERVER_DEFAULT,
+            maxOutputTokens = prefs.getInt(KEY_MAX_OUTPUT, 0),
+            autoContinue = prefs.getBoolean(KEY_AUTO_CONTINUE, true)
         )
     }
 
@@ -582,8 +659,18 @@ class SettingsRepository(context: Context) {
         /** ACP mode id: auto / approve / smart_approve / chat. */
         val remoteMode: String = "approve",
         val servers: List<ServerState> = emptyList(),
-        val apiType: ApiType = ApiType.AUTO
+        val apiType: ApiType = ApiType.AUTO,
+        /** Reasoning level for threads and tasks that do not choose their own. */
+        val effort: EffortChoice = EffortChoice.SERVER_DEFAULT,
+        /** Most tokens per request; 0 = chosen by the app. */
+        val maxOutputTokens: Int = 0,
+        /** Ask for the rest automatically when an answer is cut off. */
+        val autoContinue: Boolean = true
     ) {
+        /** Tokens to request: the thread's own limit, else the app's, where 0 means automatic. */
+        fun outputTokens(conversation: Int?): Int =
+            (conversation ?: maxOutputTokens).takeIf { it > 0 } ?: AiClient.AUTO_MAX_TOKENS
+
         val isConfigured: Boolean
             get() {
                 if (servers.isEmpty()) {
@@ -616,6 +703,25 @@ class SettingsRepository(context: Context) {
         const val MIN_AGENT_STEPS = 5
         const val MAX_AGENT_STEPS = 40
         const val DEFAULT_AGENT_STEPS = 25
+        const val MIN_OUTPUT_TOKENS = 256
+        const val MAX_OUTPUT_TOKENS = 1_000_000
+
+        /** Blank is "no extra fields"; anything else must be one JSON object. */
+        fun parseExtraParams(text: String): Result<JsonObject?> {
+            if (text.isBlank()) return Result.success(null)
+            val parsed = runCatching { Json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+                ?: return Result.failure(
+                    IllegalArgumentException("추가 매개변수는 {\"top_p\": 0.9} 같은 JSON 형식이어야 합니다.")
+                )
+            return Result.success(parsed)
+        }
+
+        private const val CAPABILITY_TTL_MS = 7L * 24 * 60 * 60 * 1000
+        private const val CAP_OUT = "cap_out_"
+        private const val CAP_EFFORT = "cap_effort_"
+        private const val KEY_EFFORT = "reasoning_effort"
+        private const val KEY_MAX_OUTPUT = "max_output_tokens"
+        private const val KEY_AUTO_CONTINUE = "auto_continue"
 
         private const val PREFS_FILE = "dsk_settings"
         private const val KEY_BASE_URL = "provider_base_url"

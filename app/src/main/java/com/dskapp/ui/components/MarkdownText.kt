@@ -102,7 +102,7 @@ private fun HeadingBlock(block: MdBlock.Heading) {
 private fun InlineText(raw: String) {
     SelectionContainer {
         Text(
-            text = inlineAnnotated(raw),
+            text = remember(raw) { inlineAnnotated(raw) },
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.padding(vertical = 3.dp)

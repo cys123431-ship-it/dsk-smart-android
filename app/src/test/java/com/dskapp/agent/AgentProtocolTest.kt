@@ -127,6 +127,14 @@ class AgentProtocolTest {
         assertTrue(AgentProtocol.needsConfirmation(AgentAction(action = "type", target = 2, text = "abc"), "비밀번호"))
     }
 
+    @Test
+    fun confirmBeforeOpeningAKoreanFinanceApp() {
+        listOf("카카오뱅크", "토스", "삼성페이", "키움증권").forEach {
+            assertTrue(it, AgentProtocol.needsConfirmation(AgentAction(action = "open_app", text = it), null))
+        }
+        assertFalse(AgentProtocol.needsConfirmation(AgentAction(action = "open_app", text = "지도"), null))
+    }
+
     // ---- isBlockedPackage ----
 
     @Test

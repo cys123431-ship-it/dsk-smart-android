@@ -1,5 +1,6 @@
 package com.dskapp.data.schedule
 
+import kotlinx.coroutines.CancellationException
 import android.app.job.JobInfo
 import android.app.job.JobParameters
 import android.app.job.JobScheduler
@@ -44,7 +45,11 @@ class ScheduledTaskJob : JobService() {
                     ScheduleNotifier.notifyResult(applicationContext, task.copy(conversationId = outcome.conversationId), outcome)
                 }
                 .onFailure { error ->
-                    val message = error.message ?: error.javaClass.simpleName
+                    val message = if (error is CancellationException) {
+                        "안드로이드가 실행을 중간에 멈췄습니다."
+                    } else {
+                        error.message ?: error.javaClass.simpleName
+                    }
                     repository.markRun(taskId, System.currentTimeMillis(), message, null)
                     ErrorLog.record("schedule", "task ${task.name} failed", error)
                     ScheduleNotifier.notifyFailure(applicationContext, task, message)
@@ -68,7 +73,7 @@ class ScheduledTaskJob : JobService() {
             val appContext = context.applicationContext
             val scheduler = appContext.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
 
-            val jobId = JOB_ID_BASE + (taskId.hashCode() and 0x7FFF)
+            val jobId = JOB_ID_BASE + (taskId.hashCode() and 0x3FFFFFFF)
             val extras = PersistableBundle().apply { putString(EXTRA_TASK_ID, taskId) }
             val builder = JobInfo.Builder(jobId, ComponentName(appContext, ScheduledTaskJob::class.java))
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)

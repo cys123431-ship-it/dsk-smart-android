@@ -12,6 +12,10 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -33,7 +37,8 @@ class OpenAiCompatibleClient(
     private val client: OkHttpClient,
     private val configProvider: (String?) -> ProviderConfig,
     private val usageRecorder: (TokenUsage) -> Unit = {},
-    private val modelHealth: ModelHealth = ModelHealth.None
+    private val modelHealth: ModelHealth = ModelHealth.None,
+    private val capabilities: CapabilityMemory = CapabilityMemory.InMemory()
 ) : AiClient {
 
     interface ModelHealth {
@@ -49,9 +54,6 @@ class OpenAiCompatibleClient(
     /** Provider capabilities are isolated by normalized base URL. */
     private val streamUsageUnsupported = ConcurrentHashMap.newKeySet<String>()
     private val learnedResponses = ConcurrentHashMap.newKeySet<String>()
-
-    /** Output caps are isolated by application model key, including its server prefix. */
-    private val outputCaps = ConcurrentHashMap<String, Int>()
 
     private fun serverKey(config: ProviderConfig): String = config.baseUrl.trimEnd('/')
 
@@ -70,18 +72,114 @@ class OpenAiCompatibleClient(
         return true
     }
 
-    private fun cappedTokens(model: String, requested: Int): Int =
-        outputCaps[model]?.let { minOf(it, requested) } ?: requested
+    private fun errorText(payload: String): String = runCatching {
+        val envelope = ChatJson.decodeFromString(ChatErrorEnvelope.serializer(), payload)
+        envelope.error?.message ?: envelope.message
+    }.getOrNull() ?: payload
 
-    private fun learnOutputCap(model: String, status: Int, payload: String, requested: Int): Int? {
-        if (status != 400 && status != 422) return null
-        val text = runCatching {
-            val envelope = ChatJson.decodeFromString(ChatErrorEnvelope.serializer(), payload)
-            envelope.error?.message ?: envelope.message
-        }.getOrNull() ?: payload
-        val cap = ModelCatalog.outputLimitFrom(text, requested) ?: return null
-        outputCaps[model] = cap
-        return cap
+    /** The adjustable part of one call; a rejection changes it and the request is sent again. */
+    private inner class Attempt(
+        private val config: ProviderConfig,
+        private val requested: Int,
+        private val options: RequestOptions,
+        val stream: Boolean
+    ) {
+        private val target = config.modelKey
+
+        // Values the user typed for this server are sent as they are, so nothing can be learned
+        // from a rejection of them and a retry would only repeat it.
+        private val extraTokens = config.extraParams?.let { extra ->
+            TOKEN_KEYS.firstNotNullOfOrNull { (extra[it] as? JsonPrimitive)?.intOrNull }
+        }
+        private val extraEffort = config.extraParams.orEmpty().keys.any { it in EFFORT_KEYS }
+
+        var responses = usesResponses(config)
+            private set
+        var includeUsage = stream && !responses && serverKey(config) !in streamUsageUnsupported
+            private set
+        var tokens = extraTokens ?: capabilities.outputCap(target)?.let { minOf(it, requested) } ?: requested
+            private set
+        var effort = if (extraEffort) null else EffortNegotiator.pick(options.effort, capabilities.effort(target))
+            private set
+        var disableThinking = false
+            private set
+        private var resends = 0
+        private var capRetries = 0
+        private var contextRetries = 0
+
+        val limited: Boolean get() = extraTokens == null && tokens < requested
+
+        /** Learns from a rejection. True when the changed request is worth sending again. */
+        fun adjust(status: Int, payload: String): Boolean {
+            if (resends >= MAX_RESENDS) return false
+            val changed = switchApi(status, payload) || dropUsage(status, payload) ||
+                lowerTokens(status, payload) || lowerEffort(status, payload) ||
+                turnThinkingOff(status, payload)
+            if (changed) resends++
+            return changed
+        }
+
+        private fun switchApi(status: Int, payload: String): Boolean {
+            if (responses || !learnResponses(config, status, payload)) return false
+            responses = true
+            includeUsage = false
+            return true
+        }
+
+        private fun dropUsage(status: Int, payload: String): Boolean {
+            if (!includeUsage || status != 400 || !payload.contains("stream_options", ignoreCase = true)) return false
+            streamUsageUnsupported.add(serverKey(config))
+            includeUsage = false
+            return true
+        }
+
+        private fun lowerTokens(status: Int, payload: String): Boolean {
+            if (extraTokens != null || (status != 400 && status != 422)) return false
+            val text = errorText(payload)
+            if (capRetries < MAX_TOKEN_RETRIES) {
+                ModelCatalog.outputLimitFrom(text, tokens)?.let { cap ->
+                    capRetries++
+                    capabilities.saveOutputCap(target, cap)
+                    tokens = cap
+                    return true
+                }
+            }
+            if (contextRetries < MAX_TOKEN_RETRIES) {
+                // Depends on how long this conversation is, so it is not remembered for the model.
+                ModelCatalog.contextFitFrom(text, tokens)?.let { fit ->
+                    contextRetries++
+                    tokens = fit
+                    return true
+                }
+            }
+            return false
+        }
+
+        private fun lowerEffort(status: Int, payload: String): Boolean {
+            val sent = effort ?: return false
+            val learned = EffortNegotiator.learn(capabilities.effort(target), sent, status, errorText(payload))
+                ?: return false
+            capabilities.saveEffort(target, learned)
+            effort = EffortNegotiator.pick(options.effort, learned)
+            return true
+        }
+
+        private fun turnThinkingOff(status: Int, payload: String): Boolean {
+            if (stream || responses || disableThinking || !isThinkingBudgetFailure(status, payload)) return false
+            disableThinking = true
+            effort = null
+            return true
+        }
+
+        fun report(reason: String?, stop: StopReason, confirmed: String?, chars: Int) = StreamReport(
+            stop = stop,
+            sentEffort = effort,
+            confirmedEffort = confirmed,
+            maxTokens = tokens,
+            maxTokensLimitedByServer = limited,
+            providerReason = reason,
+            receivedChars = chars
+        )
     }
 
     private fun report(model: String, error: AiError) {
@@ -92,67 +190,26 @@ class OpenAiCompatibleClient(
         systemPrompt: String,
         messages: List<AiMessage>,
         maxTokens: Int,
-        model: String?
+        model: String?,
+        options: RequestOptions
     ): AiResult = withContext(Dispatchers.IO) {
         val config = configProvider(model)
         if (!config.isComplete) return@withContext AiResult.Failure(AiError.NotConfigured)
 
         val target = config.modelKey
-        var tokens = cappedTokens(target, maxTokens)
-        var responses = usesResponses(config)
-        var disableThinking = false
-
-        fun newRequest(): Request = apiRequest(
-            config = config,
-            responses = responses,
-            systemPrompt = systemPrompt,
-            messages = messages,
-            maxTokens = tokens,
-            stream = false,
-            includeUsage = false,
-            disableThinking = disableThinking
-        )
+        val attempt = Attempt(config, maxTokens, options, stream = false)
 
         try {
-            var reply = fetch(newRequest())
-            var capRetried = false
-            var thinkingRetried = false
-
-            while (!reply.ok) {
-                if (!responses && learnResponses(config, reply.code, reply.body)) {
-                    responses = true
-                    reply = fetch(newRequest())
-                    continue
-                }
-
-                val cap = if (!capRetried) {
-                    learnOutputCap(target, reply.code, reply.body, tokens)
-                } else {
-                    null
-                }
-                if (cap != null) {
-                    capRetried = true
-                    tokens = cap
-                    reply = fetch(newRequest())
-                    continue
-                }
-
-                if (!responses && !thinkingRetried &&
-                    isThinkingBudgetFailure(reply.code, reply.body)
-                ) {
-                    thinkingRetried = true
-                    disableThinking = true
-                    reply = fetch(newRequest())
-                    continue
-                }
-                break
+            var reply = fetch(apiRequest(config, attempt, systemPrompt, messages))
+            while (!reply.ok && attempt.adjust(reply.code, reply.body)) {
+                reply = fetch(apiRequest(config, attempt, systemPrompt, messages))
             }
 
             if (reply.ok) {
-                val result = if (responses) {
-                    parseResponsesCompleteResponse(reply.body)
+                val result = if (attempt.responses) {
+                    parseResponsesCompleteResponse(reply.body, attempt)
                 } else {
-                    parseCompleteResponse(reply.body)
+                    parseCompleteResponse(reply.body, attempt)
                 }
                 result.also {
                     if (it is AiResult.Success) modelHealth.worked(target)
@@ -197,18 +254,21 @@ class OpenAiCompatibleClient(
         }
     }
 
-    private fun parseCompleteResponse(payload: String): AiResult {
+    private fun parseCompleteResponse(payload: String, attempt: Attempt): AiResult {
         val parsed = runCatching {
             ChatJson.decodeFromString(ChatResponse.serializer(), payload)
         }.getOrNull() ?: return invalidResponse()
 
         val usage = parsed.usage?.toTokenUsage()?.also(usageRecorder)
         val text = parsed.text()
-        if (text.isNotBlank()) return AiResult.Success(text, usage)
+        if (text.isNotBlank()) {
+            val reason = parsed.choices.firstOrNull()?.finishReason
+            return AiResult.Success(text, usage, attempt.report(reason, stopReasonFor(reason), null, text.length))
+        }
         return emptyAnswer(parsed.thinkingText().isNotBlank(), "max_tokens")
     }
 
-    private fun parseResponsesCompleteResponse(payload: String): AiResult {
+    private fun parseResponsesCompleteResponse(payload: String, attempt: Attempt): AiResult {
         val parsed = runCatching {
             ChatJson.decodeFromString(ResponsesResponse.serializer(), payload)
         }.getOrNull() ?: return invalidResponse()
@@ -218,7 +278,11 @@ class OpenAiCompatibleClient(
             return AiResult.Failure(responseFailure(parsed.error?.message))
         }
         val text = parsed.text()
-        if (text.isNotBlank()) return AiResult.Success(text, usage)
+        if (text.isNotBlank()) {
+            val reason = parsed.incompleteDetails?.reason
+            val stop = if (parsed.status == "incomplete") stopReasonFor(reason) else StopReason.COMPLETE
+            return AiResult.Success(text, usage, attempt.report(reason, stop, parsed.reasoning?.effort, text.length))
+        }
         return emptyAnswer(parsed.thinkingText().isNotBlank(), "max_output_tokens")
     }
 
@@ -287,11 +351,13 @@ class OpenAiCompatibleClient(
         messages: List<AiMessage>,
         maxTokens: Int,
         model: String?,
+        options: RequestOptions,
         onText: (String) -> Unit,
         onError: (AiError) -> Unit,
         onUsage: (TokenUsage) -> Unit,
         onReasoning: (String) -> Unit,
-        onTruncated: () -> Unit
+        onTruncated: () -> Unit,
+        onEnd: (StreamReport) -> Unit
     ): Flow<Unit> = flow<Unit> {
         val config = configProvider(model)
         if (!config.isComplete) {
@@ -299,27 +365,14 @@ class OpenAiCompatibleClient(
             return@flow
         }
 
-        var tokens = cappedTokens(config.modelKey, maxTokens)
-        var responses = usesResponses(config)
-        var includeUsage = !responses && serverKey(config) !in streamUsageUnsupported
+        val attempt = Attempt(config, maxTokens, options, stream = true)
 
-        fun newCall(): Call = client.newCall(
-            apiRequest(
-                config = config,
-                responses = responses,
-                systemPrompt = systemPrompt,
-                messages = messages,
-                maxTokens = tokens,
-                stream = true,
-                includeUsage = includeUsage
-            )
-        )
+        // A long answer may take longer than the client's overall limit. The read timeout
+        // still ends a connection that has gone silent.
+        fun newCall(): Call = client.newCall(apiRequest(config, attempt, systemPrompt, messages))
+            .also { it.timeout().timeout(0, TimeUnit.SECONDS) }
 
-        val reportUsage: (TokenUsage) -> Unit = { usage ->
-            usageRecorder(usage)
-            onUsage(usage)
-        }
-
+        val sink = StreamSink(config.modelKey, attempt, onText, onReasoning)
         val current = AtomicReference(newCall())
         coroutineScope {
             val guard = launch(start = CoroutineStart.UNDISPATCHED) {
@@ -330,37 +383,7 @@ class OpenAiCompatibleClient(
                 }
             }
             try {
-                var capRetried = false
-                while (true) {
-                    currentCoroutineContext().ensureActive()
-                    val outcome = readStream(
-                        call = current.get(),
-                        config = config,
-                        responses = responses,
-                        includeUsage = includeUsage,
-                        maxTokens = tokens,
-                        allowCapRetry = !capRetried,
-                        onText = onText,
-                        onError = onError,
-                        onUsage = reportUsage,
-                        onReasoning = onReasoning,
-                        onTruncated = onTruncated
-                    )
-                    when (outcome) {
-                        StreamOutcome.Done -> break
-                        StreamOutcome.RetryResponses -> {
-                            responses = true
-                            includeUsage = false
-                        }
-                        StreamOutcome.RetryWithoutUsage -> {
-                            streamUsageUnsupported.add(serverKey(config))
-                            includeUsage = false
-                        }
-                        is StreamOutcome.RetryWithCap -> {
-                            capRetried = true
-                            tokens = outcome.maxTokens
-                        }
-                    }
+                while (readStream(current.get(), attempt, sink)) {
                     currentCoroutineContext().ensureActive()
                     current.set(newCall())
                     currentCoroutineContext().ensureActive()
@@ -369,117 +392,102 @@ class OpenAiCompatibleClient(
                 guard.cancel()
             }
         }
+
+        sink.usage?.let {
+            usageRecorder(it)
+            onUsage(it)
+        }
+        val error = sink.error
+        if (error != null) {
+            report(config.modelKey, error)
+            onError(error)
+        } else {
+            val end = sink.report()
+            if (end.stop == StopReason.LENGTH) onTruncated()
+            onEnd(end)
+        }
     }.flowOn(Dispatchers.IO)
 
-    private sealed interface StreamOutcome {
-        data object Done : StreamOutcome
-        data object RetryResponses : StreamOutcome
-        data object RetryWithoutUsage : StreamOutcome
-        data class RetryWithCap(val maxTokens: Int) : StreamOutcome
+    /** Collects what one stream reports, so the end is announced once and in one place. */
+    private inner class StreamSink(
+        val target: String,
+        private val attempt: Attempt,
+        private val onText: (String) -> Unit,
+        private val onReasoning: (String) -> Unit
+    ) {
+        /** Only the last one counts: some servers send running totals in every chunk. */
+        var usage: TokenUsage? = null
+        var error: AiError? = null
+        var reason: String? = null
+        var confirmedEffort: String? = null
+
+        /** Set by an explicit end marker; the reason alone also ends an answer. */
+        var completed = false
+        var broken = false
+        private var chars = 0
+        private var thought = false
+
+        val started: Boolean get() = chars > 0 || thought
+        val ended: Boolean get() = completed || reason != null
+
+        fun text(delta: String?) {
+            if (delta.isNullOrEmpty()) return
+            if (chars == 0) modelHealth.worked(target)
+            chars += delta.length
+            onText(delta)
+        }
+
+        fun reasoning(delta: String?) {
+            if (delta.isNullOrEmpty()) return
+            thought = true
+            onReasoning(delta)
+        }
+
+        fun report(): StreamReport {
+            val stop = when {
+                reason != null -> stopReasonFor(reason)
+                completed -> StopReason.COMPLETE
+                broken -> StopReason.INTERRUPTED
+                else -> StopReason.NO_MARKER
+            }
+            return attempt.report(reason, stop, confirmedEffort, chars)
+        }
     }
 
-    /** Retries are decided only from an HTTP rejection, before any SSE text is delivered. */
-    private suspend fun readStream(
-        call: Call,
-        config: ProviderConfig,
-        responses: Boolean,
-        includeUsage: Boolean,
-        maxTokens: Int,
-        allowCapRetry: Boolean,
-        onText: (String) -> Unit,
-        onError: (AiError) -> Unit,
-        onUsage: (TokenUsage) -> Unit,
-        onReasoning: (String) -> Unit,
-        onTruncated: () -> Unit
-    ): StreamOutcome {
-        val target = config.modelKey
+    /**
+     * Reads one response into [sink]. True when the server rejected the request and [attempt]
+     * was changed for another try; that is decided before any text was delivered.
+     */
+    private suspend fun readStream(call: Call, attempt: Attempt, sink: StreamSink): Boolean {
         try {
             currentCoroutineContext().ensureActive()
             call.execute().use { response ->
                 if (!response.isSuccessful) {
                     val payload = response.body?.string().orEmpty()
-                    if (!responses && learnResponses(config, response.code, payload)) {
-                        return StreamOutcome.RetryResponses
-                    }
-                    if (!responses && includeUsage && response.code == 400 &&
-                        payload.contains("stream_options", ignoreCase = true)
-                    ) {
-                        return StreamOutcome.RetryWithoutUsage
-                    }
-                    if (allowCapRetry) {
-                        learnOutputCap(target, response.code, payload, maxTokens)?.let { cap ->
-                            return StreamOutcome.RetryWithCap(cap)
-                        }
-                    }
-                    val error = parseError(response.code, payload, target)
-                    report(target, error)
-                    onError(error)
-                    return StreamOutcome.Done
+                    if (attempt.adjust(response.code, payload)) return true
+                    sink.error = parseError(response.code, payload, sink.target)
+                    return false
                 }
 
-                val source = response.body?.source() ?: return StreamOutcome.Done
-                var answered = false
-
-                fun deliverText(text: String?) {
-                    if (text.isNullOrEmpty()) return
-                    onText(text)
-                    if (!answered) {
-                        answered = true
-                        modelHealth.worked(target)
-                    }
-                }
-
-                while (true) {
+                val source = response.body?.source() ?: return false
+                var heardAt = System.nanoTime()
+                while (sink.error == null) {
                     currentCoroutineContext().ensureActive()
                     val line = source.readUtf8Line() ?: break
-                    if (!line.startsWith("data:")) continue
-                    val payload = line.removePrefix("data:").trim()
-                    if (payload.isEmpty()) continue
-                    if (payload == DONE_SENTINEL) break
-
-                    if (responses) {
-                        val event = runCatching {
-                            ChatJson.decodeFromString(ResponsesStreamEvent.serializer(), payload)
-                        }.getOrNull() ?: continue
-                        when (event.type) {
-                            "response.output_text.delta" -> deliverText(event.delta)
-                            "response.reasoning_summary_text.delta",
-                            "response.reasoning_text.delta" -> {
-                                event.delta?.takeIf { it.isNotEmpty() }?.let(onReasoning)
-                            }
-                            "response.completed" -> {
-                                event.response?.usage?.let { onUsage(it.toTokenUsage()) }
-                                return StreamOutcome.Done
-                            }
-                            "response.incomplete" -> {
-                                if (event.response?.incompleteDetails?.reason == "max_output_tokens") {
-                                    onTruncated()
-                                }
-                                event.response?.usage?.let { onUsage(it.toTokenUsage()) }
-                                return StreamOutcome.Done
-                            }
-                            "response.failed", "error" -> {
-                                val message = event.response?.error?.message
-                                    ?: event.error?.message
-                                    ?: event.message
-                                onError(responseFailure(message))
-                                return StreamOutcome.Done
-                            }
-                        }
+                    val payload = if (line.startsWith("data:")) line.removePrefix("data:").trim() else ""
+                    if (payload.isEmpty()) {
+                        if (System.nanoTime() - heardAt > SILENCE_LIMIT_MS * 1_000_000) throw IOException("no data")
+                        continue
+                    }
+                    heardAt = System.nanoTime()
+                    if (payload == DONE_SENTINEL) {
+                        sink.completed = true
+                        break
+                    }
+                    if (attempt.responses) {
+                        if (readResponsesEvent(payload, sink)) break
                     } else {
-                        val chunk = runCatching {
-                            ChatJson.decodeFromString(ChatStreamChunk.serializer(), payload)
-                        }.getOrNull() ?: continue
-                        val choice = chunk.choices.firstOrNull()
-                        val delta = choice?.delta
-                        (delta?.reasoningContent ?: delta?.thinking ?: delta?.reasoning)
-                            ?.takeIf { it.isNotEmpty() }
-                            ?.let(onReasoning)
-                        deliverText(delta?.content)
-                        if (choice?.finishReason.equals("length", ignoreCase = true)) {
-                            onTruncated()
-                        }
-                        chunk.usage?.let { onUsage(it.toTokenUsage()) }
+                        readChatChunk(payload, sink)
                     }
                 }
             }
@@ -487,70 +495,114 @@ class OpenAiCompatibleClient(
             throw e
         } catch (e: IOException) {
             currentCoroutineContext().ensureActive()
-            if (!call.isCanceled()) onError(AiError.Network("서버에 연결하지 못했습니다."))
+            when {
+                // Everything had arrived; only the closing marker was lost.
+                sink.ended -> Unit
+                sink.started -> sink.broken = true
+                else -> sink.error = AiError.Network("서버에 연결하지 못했습니다.")
+            }
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            onError(AiError.Unexpected("AI 응답을 처리하지 못했습니다."))
+            sink.error = AiError.Unexpected("AI 응답을 처리하지 못했습니다.")
         }
-        return StreamOutcome.Done
+        return false
+    }
+
+    private fun readChatChunk(payload: String, sink: StreamSink) {
+        val chunk = runCatching {
+            ChatJson.decodeFromString(ChatStreamChunk.serializer(), payload)
+        }.getOrNull() ?: return
+        if (chunk.error != null) {
+            sink.error = responseFailure(chunk.error.message)
+            return
+        }
+        val choice = chunk.choices.firstOrNull()
+        val delta = choice?.delta
+        sink.reasoning(delta?.reasoningContent ?: delta?.thinking ?: delta?.reasoning)
+        sink.text(delta?.content)
+        // Usage follows in a later chunk, so reading goes on.
+        choice?.finishReason?.takeIf { it.isNotBlank() }?.let { sink.reason = it }
+        chunk.usage?.let { sink.usage = it.toTokenUsage() }
+    }
+
+    /** True when the event ends the answer. */
+    private fun readResponsesEvent(payload: String, sink: StreamSink): Boolean {
+        val event = runCatching {
+            ChatJson.decodeFromString(ResponsesStreamEvent.serializer(), payload)
+        }.getOrNull() ?: return false
+        event.response?.reasoning?.effort?.let { sink.confirmedEffort = it }
+        event.response?.usage?.let { sink.usage = it.toTokenUsage() }
+        when (event.type) {
+            "response.output_text.delta" -> sink.text(event.delta)
+            "response.reasoning_summary_text.delta",
+            "response.reasoning_text.delta" -> sink.reasoning(event.delta)
+            "response.completed" -> {
+                sink.completed = true
+                return true
+            }
+            "response.incomplete" -> {
+                sink.reason = event.response?.incompleteDetails?.reason
+                return true
+            }
+            "response.failed", "error" -> {
+                sink.error = responseFailure(
+                    event.response?.error?.message ?: event.error?.message ?: event.message
+                )
+                return true
+            }
+        }
+        return false
     }
 
     override fun testHttpClient(): OkHttpClient = client
 
     private fun apiRequest(
         config: ProviderConfig,
-        responses: Boolean,
+        attempt: Attempt,
         systemPrompt: String,
-        messages: List<AiMessage>,
-        maxTokens: Int,
-        stream: Boolean,
-        includeUsage: Boolean,
-        disableThinking: Boolean = false
+        messages: List<AiMessage>
     ): Request {
         val path: String
-        val payload: String
-        if (responses) {
+        val body: JsonObject
+        if (attempt.responses) {
             path = "responses"
-            payload = ChatJson.encodeToString(
+            body = ChatJson.encodeToJsonElement(
                 ResponsesRequest.serializer(),
                 ResponsesRequest(
                     model = config.model,
                     instructions = systemPrompt.takeIf { it.isNotBlank() },
                     input = messages.mapNotNull(::responsesRequestMessage),
-                    maxOutputTokens = maxTokens,
-                    stream = stream
+                    maxOutputTokens = attempt.tokens,
+                    stream = attempt.stream,
+                    reasoning = attempt.effort?.let { ResponsesReasoning(it.wire) }
                 )
-            )
+            ).jsonObject
         } else {
             path = "chat/completions"
-            payload = ChatJson.encodeToString(
+            body = ChatJson.encodeToJsonElement(
                 ChatRequest.serializer(),
-                buildChatRequest(
-                    config, systemPrompt, messages, maxTokens, stream, includeUsage, disableThinking
-                )
-            )
+                buildChatRequest(config, attempt, systemPrompt, messages)
+            ).jsonObject
         }
+        val extra = config.extraParams.orEmpty().filterKeys { it !in PROTECTED_KEYS }
         return Request.Builder()
             .url(config.endpoint(path))
             .addHeader("Authorization", "Bearer ${config.apiKey}")
             .addHeader("Content-Type", "application/json")
-            .addHeader("Accept", if (stream) "text/event-stream" else "application/json")
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+            .addHeader("Accept", if (attempt.stream) "text/event-stream" else "application/json")
+            .post(JsonObject(body + extra).toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
     }
 
     private fun buildChatRequest(
         config: ProviderConfig,
+        attempt: Attempt,
         systemPrompt: String,
-        messages: List<AiMessage>,
-        maxTokens: Int,
-        stream: Boolean,
-        includeUsage: Boolean,
-        disableThinking: Boolean
+        messages: List<AiMessage>
     ) = ChatRequest(
         model = config.model,
         messages = buildList {
-            val system = if (disableThinking) systemPrompt + "\n\n/no_think" else systemPrompt
+            val system = if (attempt.disableThinking) systemPrompt + "\n\n/no_think" else systemPrompt
             chatRequestMessage("system", system)?.let(::add)
             messages.forEach { message ->
                 val role = when (message.role) {
@@ -560,14 +612,12 @@ class OpenAiCompatibleClient(
                 chatRequestMessage(role, message.text, message.images.map { it.toDataUri() })?.let(::add)
             }
         },
-        maxTokens = maxTokens,
-        stream = stream,
-        streamOptions = if (stream && includeUsage) StreamOptions(includeUsage = true) else null,
-        chatTemplateKwargs = if (disableThinking) {
-            kotlinx.serialization.json.buildJsonObject {
-                put("enable_thinking", kotlinx.serialization.json.JsonPrimitive(false))
-                put("thinking", kotlinx.serialization.json.JsonPrimitive(false))
-            }
+        maxTokens = attempt.tokens,
+        stream = attempt.stream,
+        streamOptions = if (attempt.includeUsage) StreamOptions(includeUsage = true) else null,
+        reasoningEffort = attempt.effort?.wire,
+        chatTemplateKwargs = if (attempt.disableThinking) {
+            JsonObject(mapOf("enable_thinking" to JsonPrimitive(false), "thinking" to JsonPrimitive(false)))
         } else {
             null
         }
@@ -602,7 +652,9 @@ class OpenAiCompatibleClient(
         if (status != 400 && status != 404 && status != 422) return null
         val lower = text.lowercase(Locale.ROOT)
         val aboutModel = lower.contains("model")
-        val missing = MISSING_WORDS.any { lower.contains(it) }
+        // "temperature is not supported with this model" is about the parameter, not the model.
+        val aboutParameter = PARAMETER_PHRASES.any { lower.contains(it) }
+        val missing = MISSING_WORDS.any { lower.contains(it) && !(aboutParameter && it == "not supported") }
         if (!aboutModel || !missing) return null
         val name = MODEL_NAME.find(text)?.groupValues?.get(1).orEmpty()
         return AiError.ModelUnavailable(name)
@@ -613,6 +665,7 @@ class OpenAiCompatibleClient(
             "not found", "does not exist", "not exist", "not available", "unavailable",
             "model_not_found", "unknown model", "invalid model", "no such model", "not supported"
         )
+        private val PARAMETER_PHRASES = listOf("with this model", "by this model", "for this model", "parameter")
         private val ROUTE_DOWN_WORDS = listOf(
             "route is unavailable", "unavailable for this deployment", "no deployment",
             "deployment not found", "deployment is unavailable"
@@ -631,6 +684,18 @@ class OpenAiCompatibleClient(
             "Qwen/Qwen3.8-27B-FP8",
             "nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4"
         )
+
+        private const val MAX_RESENDS = 8
+        private val TOKEN_KEYS = listOf("max_tokens", "max_completion_tokens", "max_output_tokens")
+        private val EFFORT_KEYS = setOf("reasoning_effort", "reasoning")
+
+        /** Relays keep a dead request open with comment lines, which the read timeout never sees. */
+        private const val SILENCE_LIMIT_MS = 10 * 60_000L
+        private const val MAX_TOKEN_RETRIES = 2
+
+        /** Overwriting these from the extra parameters would send something else than the screen shows. */
+        private val PROTECTED_KEYS =
+            setOf("model", "messages", "input", "instructions", "stream", "stream_options")
 
         private const val DONE_SENTINEL = "[DONE]"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()

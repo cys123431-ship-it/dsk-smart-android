@@ -6,6 +6,13 @@ package com.dskapp.data.ai
  * tool: editing, photo text extraction, translation, coding are all normal chat requests.
  */
 object Prompts {
+    /** Fences [text] as data with more backticks than it contains, so it cannot end the block itself. */
+    fun fenced(text: String): String {
+        val longest = Regex("`{3,}").findAll(text).maxOfOrNull { it.value.length } ?: 2
+        val fence = "`".repeat(longest + 1)
+        return "$fence\n$text\n$fence"
+    }
+
 
     /** Base persona for every conversation. */
     val SYSTEM = """
@@ -62,6 +69,10 @@ object Prompts {
     /** Header for the user's standing instructions from Settings. */
     const val CUSTOM_INSTRUCTIONS_HEADER =
         "The user's standing instructions (follow them unless the current request says otherwise):"
+
+    /** Header for instructions that belong to one thread only. */
+    const val THREAD_INSTRUCTIONS_HEADER =
+        "Instructions for this conversation only (they take priority over the standing instructions):"
 
     /** Scheduled runs have nobody to answer follow-up questions. */
     const val SCHEDULED_HINT =

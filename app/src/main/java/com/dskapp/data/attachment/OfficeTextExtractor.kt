@@ -12,6 +12,8 @@ import java.util.zip.ZipInputStream
  * only need element names and text runs, never attributes or namespaces.
  */
 object OfficeTextExtractor {
+    private const val MAX_UNPACKED_BYTES = 48 * 1024 * 1024
+
 
     private val TAG_OR_TEXT = Regex("<[^>]+>|[^<]+")
     private val SLIDE_ENTRY = Regex("""ppt/slides/slide(\d+)\.xml""")
@@ -191,6 +193,7 @@ object OfficeTextExtractor {
         accept: (String) -> Boolean,
         onEntry: (String, ByteArray) -> Unit
     ) {
+        var total = 0
         ZipInputStream(ByteArrayInputStream(bytes)).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
@@ -203,6 +206,9 @@ object OfficeTextExtractor {
                 while (true) {
                     val read = zip.read(chunk)
                     if (read <= 0) break
+                    // A small file can unpack to gigabytes and take the whole app down.
+                    total += read
+                    require(total <= MAX_UNPACKED_BYTES) { "문서의 압축을 풀면 너무 커서 읽을 수 없습니다." }
                     buffer.write(chunk, 0, read)
                 }
                 onEntry(entry.name, buffer.toByteArray())

@@ -63,7 +63,8 @@ object AgentBridge {
                 AgentOutcome("폰 조작 중 오류: ${e.message}", emptyList(), finished = false)
             }
             withContext(NonCancellable) {
-                svc.overlay.showResult(if (outcome.finished) "완료" else "멈춤", outcome.summary)
+                // The overlay dies with the accessibility service; the record must still be saved.
+                runCatching { svc.overlay.showResult(if (outcome.finished) "완료" else "멈춤", outcome.summary) }
                 runCatching {
                     ServiceLocator.chats(appContext).appendMessage(
                         conversationId = conversationId,
@@ -71,8 +72,11 @@ object AgentBridge {
                         content = formatRecord(outcome)
                     )
                 }
-                _running.value = false
             }
+        }.also { started ->
+            // Also runs when the job was cancelled before its first line, which used to leave
+            // "이미 폰 조작이 진행 중입니다" on until the app was restarted.
+            started.invokeOnCompletion { _running.value = false }
         }
         return true
     }

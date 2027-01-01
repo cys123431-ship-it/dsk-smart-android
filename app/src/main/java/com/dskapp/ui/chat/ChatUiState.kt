@@ -1,6 +1,9 @@
 package com.dskapp.ui.chat
 
+import com.dskapp.data.ai.EffortChoice
+import com.dskapp.data.chat.AnswerMeta
 import com.dskapp.data.chat.Attachment
+import com.dskapp.data.chat.ConversationOptions
 
 /** UI model of a chat message (DB entity resolved to renderable form). */
 data class ChatMessage(
@@ -16,7 +19,9 @@ data class ChatMessage(
     val reasoning: String? = null,
     val isBookmarked: Boolean = false,
     /** Shown instead of "생각하는 중…" while the answer waits on something (web search). */
-    val status: String? = null
+    val status: String? = null,
+    /** How the answer ended, its time and cost; null for user turns and older answers. */
+    val meta: AnswerMeta? = null
 ) {
     /** A real assistant answer (not an error bubble or an empty placeholder). */
     val isExportable: Boolean
@@ -42,10 +47,14 @@ data class ChatUiState(
     /** Listed by the server but failed to answer recently; the picker marks these. */
     val unavailableModels: Set<String> = emptySet(),
     /** The next message is a phone-agent goal instead of a chat question. */
-    val agentMode: Boolean = false
+    val agentMode: Boolean = false,
+    /** Request settings of this thread; unset fields follow the app defaults below. */
+    val options: ConversationOptions = ConversationOptions(),
+    val defaultEffort: EffortChoice = EffortChoice.SERVER_DEFAULT,
+    val defaultMaxOutputTokens: Int = 0
 ) {
     val canSend: Boolean
-        get() = !isSending && (input.isNotBlank() || pendingAttachments.isNotEmpty())
+        get() = !isSending && !isImporting && (input.isNotBlank() || pendingAttachments.isNotEmpty())
 
     val isEmpty: Boolean
         get() = messages.isEmpty()
@@ -56,4 +65,9 @@ data class ChatUiState(
     /** Id of the last stored assistant message, the only one that can be regenerated. */
     val regenerableId: Long?
         get() = messages.lastOrNull()?.takeIf { !it.isUser && it.id > 0 && !isSending }?.id
+
+    /** Id of the last answer when it was cut off and can be written on. */
+    val continuableId: Long?
+        get() = messages.lastOrNull()
+            ?.takeIf { it.id == regenerableId && it.isExportable && it.meta?.canContinue == true }?.id
 }

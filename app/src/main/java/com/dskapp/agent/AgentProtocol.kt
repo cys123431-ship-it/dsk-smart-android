@@ -69,6 +69,12 @@ object AgentProtocol {
         "crypto", "coin", "upbit", "bithumb", "korbit", "toss", "otp", "authenticator"
     )
 
+    /** "open_app" names an app as the user sees it, which is usually Korean. */
+    private val BLOCKED_APP_NAMES: List<String> = BLOCKED_KEYWORDS + listOf(
+        "은행", "뱅크", "페이", "카드", "지갑", "증권", "주식", "투자", "보험", "코인",
+        "토스", "업비트", "빗썸", "인증"
+    )
+
     private val json: Json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -175,7 +181,7 @@ object AgentProtocol {
         return when (action.action) {
             "tap", "long_press" -> RISKY_WORDS.containsMatchIn(label)
             "type" -> SECRET_WORDS.containsMatchIn(label)
-            "open_app" -> BLOCKED_KEYWORDS.any { action.text.orEmpty().contains(it, ignoreCase = true) }
+            "open_app" -> BLOCKED_APP_NAMES.any { action.text.orEmpty().contains(it, ignoreCase = true) }
             else -> false
         }
     }

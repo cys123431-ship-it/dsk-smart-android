@@ -53,7 +53,7 @@ val MODEL_LIST_BOX_HEIGHT = 232.dp
 private val MODEL_ROW_HEIGHT = 44.dp
 
 /** List key of the "use the default model" row; model ids never contain this. */
-private const val DEFAULT_ROW_KEY = "default"
+private const val DEFAULT_ROW_KEY = " default"
 
 /**
  * The whole model list in a scrollable box, every entry selectable.

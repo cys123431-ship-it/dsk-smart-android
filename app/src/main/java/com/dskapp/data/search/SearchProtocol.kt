@@ -92,7 +92,7 @@ object SearchProtocol {
         }
         report.pages.forEach { page ->
             append("\n### 본문 발췌: ").append(page.title ?: page.url).append(" (").append(page.url).append(")\n```\n")
-            append(page.text)
+            append(page.text.replace("```", "'''")) // a fence in the page would end the data block
             append("\n```\n")
         }
 

@@ -1,14 +1,19 @@
 package com.dskapp.data.schedule
 
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import com.dskapp.data.ai.AnswerRequest
+import com.dskapp.data.ai.AnswerSession
+import com.dskapp.data.ai.EffortChoice
+import com.dskapp.data.ai.RequestOptions
+import com.dskapp.data.ai.StopReason
+import com.dskapp.data.chat.AnswerMeta
 import android.content.Context
 import com.dskapp.agent.AgentBridge
 import com.dskapp.data.ai.AiError
 import com.dskapp.data.ai.AiMessage
-import com.dskapp.data.ai.AiResult
 import com.dskapp.data.ai.AiRole
 import com.dskapp.data.ai.Prompts
-import com.dskapp.data.ai.ThinkTags
-import com.dskapp.data.ai.TokenUsage
 import com.dskapp.data.ai.userMessage
 import com.dskapp.data.attachment.AttachmentStore
 import com.dskapp.data.chat.Attachment
@@ -26,7 +31,6 @@ data class RunOutcome(val conversationId: Long, val answer: String)
  */
 object ScheduledTaskRunner {
 
-    private const val MAX_TOKENS = 4096
     private const val MAX_LINKS = 3
 
     suspend fun run(context: Context, taskId: String): Result<RunOutcome> = runCatching {
@@ -40,7 +44,7 @@ object ScheduledTaskRunner {
         // Reuse the task's thread; recreate it if the user deleted it.
         val existing = task.conversationId?.let { chats.conversation(it) }
         val conversationId = existing?.id ?: chats.createConversation("⏰ ${task.name}")
-        if (existing == null) schedule.markRun(task.id, task.lastRunAt ?: 0L, task.lastError, conversationId)
+        if (existing == null) schedule.setConversation(task.id, conversationId)
 
         if (task.usePhoneAgent) {
             chats.appendMessage(conversationId, ChatViewModel.ROLE_USER, "📱 ${task.prompt}")
@@ -69,9 +73,8 @@ object ScheduledTaskRunner {
         val requestText = buildString {
             append(task.prompt)
             links.forEach { link ->
-                append("\n\n### 첨부 파일: ").append(link.displayName).append("\n```\n")
-                append(AttachmentStore.readText(link))
-                append("\n```")
+                append("\n\n### 첨부 파일: ").append(link.displayName).append('\n')
+                append(Prompts.fenced(AttachmentStore.readText(link)))
             }
         }
         val searchEnabled = settings.state.value.webSearch
@@ -83,61 +86,82 @@ object ScheduledTaskRunner {
             append("\n\n").append(Prompts.SCHEDULED_HINT)
         }
 
-        // Same search loop as the chat screen ("매일 아침 뉴스 요약" needs it most).
-        var messages = listOf(AiMessage(AiRole.USER, requestText))
-        var usage: TokenUsage? = null
+        // The same engine as the chat screen: web search, and going on when an answer is cut off.
         val searchFiles = mutableListOf<Attachment>()
-        var round = 0
-        var result: AiResult
-        while (true) {
-            result = ServiceLocator.aiClient(appContext).complete(
-                systemPrompt = system,
-                messages = messages,
-                maxTokens = MAX_TOKENS,
-                model = task.model ?: existing?.model
+        val current = settings.state.value
+        val session = AnswerSession(
+            ai = ServiceLocator.aiClient(appContext),
+            search = { queries, finalRound ->
+                val report = ServiceLocator.webSearch(appContext).run(queries)
+                val results = SearchProtocol.resultsMessage(report, finalRound)
+                if (report.hits.isNotEmpty()) {
+                    searchFiles += AttachmentStore.saveText(appContext, "🔍 ${queries.first()}".take(60), results)
+                }
+                results
+            }
+        )
+        val result = try {
+            session.run(
+                AnswerRequest(
+                    system = system,
+                    messages = listOf(AiMessage(AiRole.USER, requestText)),
+                    model = task.model ?: existing?.model,
+                    maxTokens = current.outputTokens(null),
+                    options = RequestOptions(EffortChoice.fromId(task.effort) ?: current.effort),
+                    autoContinue = current.autoContinue,
+                    searchEnabled = searchEnabled
+                )
             )
-            if (result !is AiResult.Success) break
-            result.usage?.let { usage = usage?.plus(it) ?: it }
-            if (!searchEnabled || round >= SearchProtocol.MAX_ROUNDS) break
-            val queries = SearchProtocol.parseRequest(ThinkTags.split(result.text).second) ?: break
-            round++
-            val report = ServiceLocator.webSearch(appContext).run(queries)
-            val results = SearchProtocol.resultsMessage(report, finalRound = round >= SearchProtocol.MAX_ROUNDS)
-            if (report.hits.isNotEmpty()) {
-                searchFiles += AttachmentStore.saveText(appContext, "🔍 ${queries.first()}".take(60), results)
-            }
-            // The model's own <think> block is not part of its answer; sending it back only
-            // costs tokens (the chat screen already strips it the same way).
-            val answerSoFar = ThinkTags.split(result.text).second.trim()
-            messages = messages + AiMessage(AiRole.ASSISTANT, answerSoFar) + AiMessage(AiRole.USER, results)
+        } catch (e: Throwable) {
+            // Cancelled or broken: no message will ever point at these files.
+            withContext(NonCancellable) { AttachmentStore.deleteAll(searchFiles) }
+            throw e
         }
-        when (result) {
-            is AiResult.Success -> {
-                val (reasoning, raw) = ThinkTags.split(result.text)
-                val answer = (if (searchEnabled) SearchProtocol.stripRequests(raw) else raw.trim())
-                    .ifEmpty { "응답이 비어 있습니다." }
-                chats.appendMessage(
-                    conversationId = conversationId,
-                    role = ChatViewModel.ROLE_ASSISTANT,
-                    content = answer,
-                    attachmentsJson = AttachmentCodec.encode(searchFiles),
-                    promptTokens = usage?.promptTokens,
-                    completionTokens = usage?.completionTokens,
-                    reasoning = reasoning
-                )
-                RunOutcome(conversationId, answer)
-            }
-            is AiResult.Failure -> {
-                AttachmentStore.deleteAll(searchFiles)
-                chats.appendMessage(
-                    conversationId = conversationId,
-                    role = ChatViewModel.ROLE_ASSISTANT,
-                    content = "예약 실행 실패: ${failureText(result.error, task.model)}",
-                    isError = true
-                )
-                error(failureText(result.error, task.model))
-            }
+
+        val failure = result.error
+        if (failure != null) {
+            AttachmentStore.deleteAll(searchFiles)
+            val message = failureText(failure, task.model)
+            chats.appendMessage(
+                conversationId = conversationId,
+                role = ChatViewModel.ROLE_ASSISTANT,
+                content = "예약 실행 실패: $message",
+                isError = true
+            )
+            error(message)
         }
+
+        val answer = result.text.trim().ifEmpty { "응답이 비어 있습니다." }
+        val report = result.report
+        val usage = result.usage
+        chats.appendMessage(
+            conversationId = conversationId,
+            role = ChatViewModel.ROLE_ASSISTANT,
+            content = answer,
+            attachmentsJson = AttachmentCodec.encode(searchFiles),
+            promptTokens = usage?.promptTokens,
+            completionTokens = usage?.completionTokens,
+            reasoning = result.reasoning,
+            meta = AnswerMeta(
+                model = task.model ?: existing?.model ?: current.model,
+                effortSent = report?.sentEffort?.wire,
+                effortConfirmed = report?.confirmedEffort,
+                maxTokens = report?.maxTokens ?: 0,
+                limitedByServer = report?.maxTokensLimitedByServer ?: false,
+                reasoningTokens = usage?.reasoningTokens,
+                firstTokenMs = result.firstTokenMs,
+                durationMs = result.durationMs,
+                stop = (report?.stop ?: StopReason.COMPLETE).name,
+                providerReason = report?.providerReason,
+                continues = result.continues,
+                costUsd = usage?.let {
+                    current.costUsd(it.promptTokens.toLong(), it.completionTokens.toLong())
+                },
+                receivedChars = report?.receivedChars ?: 0,
+                storedChars = answer.length
+            ).encode()
+        )
+        RunOutcome(conversationId, answer)
     }
 
     /** A task with its own model keeps that model when the default changes: say where to fix it. */

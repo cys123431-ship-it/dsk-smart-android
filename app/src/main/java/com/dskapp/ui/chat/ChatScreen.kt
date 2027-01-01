@@ -1,5 +1,8 @@
 package com.dskapp.ui.chat
 
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.runtime.saveable.rememberSaveable
 import android.Manifest
 import android.content.Context
 import android.content.Intent
@@ -196,7 +199,12 @@ fun ChatScreen(
         val capture = createCameraCapture(context)
         if (capture != null) {
             cameraCapture = capture
-            cameraLauncher.launch(capture.uri)
+            // Phones without a camera app (work profiles) throw instead of returning.
+            runCatching { cameraLauncher.launch(capture.uri) }.onFailure {
+                cameraCapture = null
+                capture.file.delete()
+                scope.launch { snackbarHostState.showSnackbar("카메라 앱을 열 수 없습니다.") }
+            }
         } else {
             scope.launch { snackbarHostState.showSnackbar("카메라를 사용할 수 없습니다.") }
         }
@@ -372,6 +380,7 @@ internal fun ChatScaffold(
     val scope = rememberCoroutineScope()
     val exportService = remember { ExportService(context) }
     var showExportSheet by remember { mutableStateOf(false) }
+    var showOptions by rememberSaveable { mutableStateOf(false) }
 
     Scaffold(
         modifier = modifier,
@@ -403,6 +412,13 @@ internal fun ChatScaffold(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showOptions = true }) {
+                        Icon(
+                            Icons.Filled.Tune,
+                            contentDescription = "이 대화 설정",
+                            tint = if (state.options.isDefault) LocalContentColor.current else MaterialTheme.colorScheme.primary
+                        )
+                    }
                     IconButton(onClick = onOpenSearch) {
                         Icon(Icons.Filled.Search, contentDescription = "검색")
                     }
@@ -453,9 +469,20 @@ internal fun ChatScaffold(
             speakingId = speakingId,
             onSpeak = onSpeak,
             onToggleBookmark = viewModel::toggleBookmark,
+            onContinue = viewModel::continueAnswer,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+        )
+    }
+
+    if (showOptions) {
+        ThreadOptionsSheet(
+            options = state.options,
+            defaultEffort = state.defaultEffort,
+            defaultMaxTokens = state.defaultMaxOutputTokens,
+            onChange = viewModel::setOptions,
+            onDismiss = { showOptions = false }
         )
     }
 

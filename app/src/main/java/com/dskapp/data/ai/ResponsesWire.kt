@@ -10,8 +10,13 @@ internal data class ResponsesRequest(
     val instructions: String? = null,
     val input: List<ResponsesInputMessage>,
     @SerialName("max_output_tokens") val maxOutputTokens: Int,
-    val stream: Boolean = false
+    val stream: Boolean = false,
+    val reasoning: ResponsesReasoning? = null
 )
+
+/** Sent with the request and echoed back with the level the server really used. */
+@Serializable
+internal data class ResponsesReasoning(val effort: String? = null)
 
 @Serializable
 internal data class ResponsesInputMessage(
@@ -55,7 +60,8 @@ internal data class ResponsesResponse(
     @SerialName("output_text") val outputText: String? = null,
     val usage: ResponsesUsage? = null,
     val error: ResponsesError? = null,
-    @SerialName("incomplete_details") val incompleteDetails: ResponsesIncompleteDetails? = null
+    @SerialName("incomplete_details") val incompleteDetails: ResponsesIncompleteDetails? = null,
+    val reasoning: ResponsesReasoning? = null
 ) {
     fun text(): String {
         val text = output.asSequence()
@@ -91,11 +97,13 @@ internal data class ResponsesTextPart(
 @Serializable
 internal data class ResponsesUsage(
     @SerialName("input_tokens") val inputTokens: Int = 0,
-    @SerialName("output_tokens") val outputTokens: Int = 0
+    @SerialName("output_tokens") val outputTokens: Int = 0,
+    @SerialName("output_tokens_details") val outputDetails: OutputTokenDetails? = null
 ) {
     fun toTokenUsage() = TokenUsage(
         promptTokens = inputTokens,
-        completionTokens = outputTokens
+        completionTokens = outputTokens,
+        reasoningTokens = outputDetails?.reasoningTokens
     )
 }
 

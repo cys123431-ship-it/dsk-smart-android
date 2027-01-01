@@ -971,7 +971,7 @@ class SettingsViewModel(
         viewModelScope.launch {
             _uiState.update { it.copy(isDiscovering = true, remoteStatus = "PC를 찾는 중…") }
             refreshNetwork()
-            val snapshot = NetworkRoute.snapshot(appContext)
+            val snapshot = runCatching { NetworkRoute.snapshot(appContext) }.getOrDefault(NetworkRoute.Snapshot())
             val candidates = buildList {
                 // Remembered addresses first: they worked before and they are instant to test.
                 addAll(repository.knownPcs().map { it.address })

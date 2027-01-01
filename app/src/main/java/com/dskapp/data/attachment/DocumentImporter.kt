@@ -52,7 +52,7 @@ object DocumentImporter {
                         listOf(AttachmentStore.saveText(context, name, text))
                     }
 
-                    ext == "doc" || ext == "ppt" || ext == "hwp" ->
+                    ext in setOf("doc", "ppt", "hwp", "hwpx", "xls", "xlsx") ->
                         throw IllegalArgumentException(UNSUPPORTED)
 
                     else ->

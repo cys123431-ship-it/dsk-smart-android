@@ -50,6 +50,18 @@ class BackupCodecTest {
     }
 
     @Test
+    fun threadSettingsAndAnswerDetailsSurvive() {
+        val original = sample().let { file ->
+            file.copy(
+                conversations = file.conversations.map { thread ->
+                    thread.copy(options = "{o}", messages = thread.messages.map { it.copy(meta = "{m}") })
+                }
+            )
+        }
+        assertEquals(original, BackupCodec.decode(BackupCodec.encode(original)))
+    }
+
+    @Test
     fun decodeIgnoresUnknownKeys() {
         val text = """
             {

@@ -1,5 +1,6 @@
 package com.dskapp.ui.settings
 
+import com.dskapp.di.ServiceLocator
 import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -282,6 +283,15 @@ fun SettingsScreen(
                 placeholder = { Text("deepseek-ai/DeepSeek-V4.1-Flash") },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
+            )
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+            val context = LocalContext.current
+            AnswerSection(
+                repository = remember { ServiceLocator.settings(context) },
+                serverId = state.serverId,
+                serverName = selectedPreset.name
             )
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))

@@ -27,7 +27,9 @@ data class ConversationEntity(
     val model: String? = null,
     /** Running summary of the messages up to [summaryUpToId], sent instead of them. */
     val summary: String? = null,
-    val summaryUpToId: Long? = null
+    val summaryUpToId: Long? = null,
+    /** [ConversationOptions] as JSON; null means the app defaults. */
+    val options: String? = null
 )
 
 /**
@@ -59,7 +61,9 @@ data class MessageEntity(
     val completionTokens: Int? = null,
     /** The model's thinking, kept apart from the answer and never sent back to the model. */
     val reasoning: String? = null,
-    @ColumnInfo(defaultValue = "0") val isBookmarked: Boolean = false
+    @ColumnInfo(defaultValue = "0") val isBookmarked: Boolean = false,
+    /** [AnswerMeta] as JSON: how the answer ended, time, cost. Null for older answers. */
+    val meta: String? = null
 )
 
 /** A starred answer with the title of its thread, for the 즐겨찾기 screen. */
@@ -86,15 +90,32 @@ interface ChatDao {
     @Query("SELECT * FROM conversations ORDER BY id ASC")
     suspend fun getAllConversations(): List<ConversationEntity>
 
-    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt ASC, id ASC")
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY id ASC")
     fun observeMessages(conversationId: Long): Flow<List<MessageEntity>>
 
-    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY createdAt ASC, id ASC")
+    @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY id ASC")
     suspend fun getMessages(conversationId: Long): List<MessageEntity>
 
     /** Ids grow with time inside a thread, so "from this id on" is "this message and later". */
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId AND id >= :fromId")
     suspend fun getMessagesFrom(conversationId: Long, fromId: Long): List<MessageEntity>
+
+    /** Rewrites a stored answer in place, e.g. when it is continued after a cut-off. */
+    @Query(
+        "UPDATE messages SET content = :content, promptTokens = :promptTokens, " +
+            "completionTokens = :completionTokens, reasoning = :reasoning, meta = :meta WHERE id = :id"
+    )
+    suspend fun updateAnswer(
+        id: Long,
+        content: String,
+        promptTokens: Int?,
+        completionTokens: Int?,
+        reasoning: String?,
+        meta: String?
+    ): Int
+
+    @Query("UPDATE conversations SET options = :options WHERE id = :id")
+    suspend fun setOptions(id: Long, options: String?)
 
     @Query("DELETE FROM messages WHERE conversationId = :conversationId AND id >= :fromId")
     suspend fun deleteMessagesFrom(conversationId: Long, fromId: Long)
@@ -198,7 +219,7 @@ interface ChatDao {
 
 @Database(
     entities = [ConversationEntity::class, MessageEntity::class],
-    version = 3,
+    version = 4,
     exportSchema = true
 )
 abstract class ChatDatabase : RoomDatabase() {
@@ -223,6 +244,14 @@ abstract class ChatDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE messages ADD COLUMN reasoning TEXT")
                 db.execSQL("ALTER TABLE messages ADD COLUMN isBookmarked INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /** v4: answer diagnostics and per-thread request options. Both nullable. */
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN meta TEXT")
+                db.execSQL("ALTER TABLE conversations ADD COLUMN options TEXT")
             }
         }
     }

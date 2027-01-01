@@ -55,7 +55,8 @@ class BackupService(private val context: Context, private val repository: ChatRe
                     completionTokens = message.completionTokens,
                     attachments = backupAttachments,
                     reasoning = message.reasoning,
-                    isBookmarked = message.isBookmarked
+                    isBookmarked = message.isBookmarked,
+                    meta = message.meta
                 )
             }
             messageCount += backupMessages.size
@@ -65,6 +66,7 @@ class BackupService(private val context: Context, private val repository: ChatRe
                 updatedAt = conversation.updatedAt,
                 isPinned = conversation.isPinned,
                 model = conversation.model,
+                options = conversation.options,
                 messages = backupMessages
             )
         }
@@ -161,7 +163,8 @@ class BackupService(private val context: Context, private val repository: ChatRe
                         promptTokens = message.promptTokens,
                         completionTokens = message.completionTokens,
                         reasoning = message.reasoning,
-                        isBookmarked = message.isBookmarked
+                        isBookmarked = message.isBookmarked,
+                        meta = message.meta
                     )
                 }
                 repository.insertRestored(
@@ -171,7 +174,8 @@ class BackupService(private val context: Context, private val repository: ChatRe
                         createdAt = conversation.createdAt,
                         updatedAt = conversation.updatedAt,
                         isPinned = conversation.isPinned,
-                        model = conversation.model
+                        model = conversation.model,
+                        options = conversation.options
                     ),
                     messages = messages
                 )

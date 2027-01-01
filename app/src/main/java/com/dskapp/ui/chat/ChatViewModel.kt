@@ -1,5 +1,25 @@
 package com.dskapp.ui.chat
 
+import com.dskapp.data.ai.AnswerRequest
+import com.dskapp.data.ai.AnswerSession
+import com.dskapp.data.ai.AnswerSnapshot
+import com.dskapp.data.ai.EffortChoice
+import com.dskapp.data.ai.RequestOptions
+import com.dskapp.data.ai.StopReason
+import com.dskapp.data.ai.userText
+import com.dskapp.data.chat.AnswerDetail
+import com.dskapp.data.chat.AnswerMeta
+import com.dskapp.data.chat.ConversationOptions
+import com.dskapp.data.chat.Draft
+import com.dskapp.data.chat.DraftStore
+import com.dskapp.data.chat.PartialAnswer
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import android.content.Context
 import android.net.Uri
 import android.util.Base64
@@ -16,8 +36,6 @@ import com.dskapp.data.ai.AiMessage
 import com.dskapp.data.ai.AiResult
 import com.dskapp.data.ai.AiRole
 import com.dskapp.data.ai.Prompts
-import com.dskapp.data.ai.ThinkTags
-import com.dskapp.data.ai.TokenUsage
 import com.dskapp.data.ai.userMessage
 import com.dskapp.data.attachment.AttachmentStore
 import com.dskapp.data.attachment.DocumentImporter
@@ -63,7 +81,8 @@ class ChatViewModel(
     private val settingsRepository: SettingsRepository,
     private val aiClient: AiClient,
     private val linkReader: LinkReader,
-    private val webSearch: WebSearchRunner
+    private val webSearch: WebSearchRunner,
+    private val drafts: DraftStore
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(
@@ -78,16 +97,83 @@ class ChatViewModel(
     private var streamJob: Job? = null
     private var autoTitleJob: Job? = null
 
+    /** The stored answer being written on; its growing copy is shown instead of it. */
+    private var continuingId: Long? = null
+
     init {
         observeMessages()
         observeConversation()
         observeSettings()
+        viewModelScope.launch {
+            recoverPartialAnswer()
+            restoreDraft()
+            keepDraft()
+        }
     }
+
+    /**
+     * An answer that was still arriving when Android killed the app is stored as a normal,
+     * cut-off answer. Skipped while another view model of this thread is still writing it.
+     */
+    private suspend fun recoverPartialAnswer() {
+        if (conversationId in activeAnswers) return
+        val partial = drafts.partial(conversationId) ?: return
+        if (partial.text.isNotBlank()) {
+            val meta = (AnswerMeta.decode(partial.meta) ?: AnswerMeta())
+                .copy(stop = StopReason.APP_CLOSED.name, storedChars = partial.text.length)
+            val saved = runCatching {
+                val messages = chatRepository.messages(conversationId)
+                val target = partial.messageId?.let { id -> messages.firstOrNull { it.id == id } }
+                // The app may have died between storing the whole answer and dropping this copy.
+                val existing = target ?: messages.lastOrNull()?.takeIf { it.role == ROLE_ASSISTANT }
+                if (existing != null && existing.content.startsWith(partial.text.trim())) return@runCatching
+                if (target != null) {
+                    chatRepository.updateAnswer(
+                        target.id, partial.text, target.promptTokens, target.completionTokens,
+                        partial.reasoning, meta.encode()
+                    )
+                } else {
+                    chatRepository.appendMessage(
+                        conversationId = conversationId,
+                        role = ROLE_ASSISTANT,
+                        content = partial.text,
+                        reasoning = partial.reasoning,
+                        meta = meta.encode()
+                    )
+                }
+            }
+            // The only copy of the answer; the next start tries again.
+            if (saved.isFailure) return
+        }
+        drafts.clearPartial(conversationId)
+    }
+
+    /** Text shared from another app may already be in the input; the draft never replaces it. */
+    private suspend fun restoreDraft() {
+        val draft = drafts.draft(conversationId) ?: return
+        val files = AttachmentCodec.decode(draft.attachmentsJson).filter { File(it.localPath).isFile }
+        _uiState.update { state ->
+            state.copy(
+                input = state.input.ifBlank { draft.text },
+                pendingAttachments = (files + state.pendingAttachments).distinctBy { it.localPath }
+            )
+        }
+    }
+
+    private suspend fun keepDraft() {
+        _uiState.map { currentDraft(it) }.distinctUntilChanged().collectLatest { draft ->
+            delay(DRAFT_SAVE_DELAY_MS)
+            drafts.saveDraft(conversationId, draft)
+        }
+    }
+
+    private fun currentDraft(state: ChatUiState) =
+        Draft(state.input, AttachmentCodec.encode(state.pendingAttachments))
 
     private fun observeMessages() {
         viewModelScope.launch {
             chatRepository.observeMessages(conversationId).collectLatest { entities ->
-                val stored = entities.map { e -> e.toUi() }
+                val stored = entities.filter { it.id != continuingId }.map { e -> e.toUi() }
                 _uiState.update { state ->
                     // Keep the streaming placeholder (negative id) below the stored history.
                     state.copy(messages = stored + state.messages.filter { it.id < 0 })
@@ -101,7 +187,13 @@ class ChatViewModel(
         viewModelScope.launch {
             chatRepository.observeConversation(conversationId).collectLatest { conversation ->
                 if (conversation != null) {
-                    _uiState.update { it.copy(title = conversation.title, threadModel = conversation.model) }
+                    _uiState.update {
+                        it.copy(
+                            title = conversation.title,
+                            threadModel = conversation.model,
+                            options = ConversationOptions.decode(conversation.options)
+                        )
+                    }
                 }
             }
         }
@@ -115,7 +207,9 @@ class ChatViewModel(
                         needsSetup = !settings.isConfigured,
                         defaultModel = settings.model,
                         knownModels = settings.knownModels,
-                        unavailableModels = settings.unavailableModels
+                        unavailableModels = settings.unavailableModels,
+                        defaultEffort = settings.effort,
+                        defaultMaxOutputTokens = settings.maxOutputTokens
                     )
                 }
             }
@@ -131,7 +225,8 @@ class ChatViewModel(
         promptTokens = promptTokens,
         completionTokens = completionTokens,
         reasoning = reasoning,
-        isBookmarked = isBookmarked
+        isBookmarked = isBookmarked,
+        meta = AnswerMeta.decode(meta)
     )
 
     // ---------------------------------------------------------------- input state
@@ -160,6 +255,10 @@ class ChatViewModel(
     fun setThreadModel(model: String?) {
         val override = model?.takeIf { it.isNotBlank() && it != _uiState.value.defaultModel }
         viewModelScope.launch { chatRepository.setModel(conversationId, override) }
+    }
+
+    fun setOptions(options: ConversationOptions) {
+        viewModelScope.launch { chatRepository.setOptions(conversationId, options) }
     }
 
     // ---------------------------------------------------------------- attachments
@@ -407,6 +506,24 @@ class ChatViewModel(
         }
     }
 
+    /** Writes on from the end of the last answer when it was cut off. */
+    fun continueAnswer() {
+        val state = _uiState.value
+        val targetId = state.continuableId ?: return
+        if (state.needsSetup) return
+        _uiState.update { it.copy(isSending = true) }
+        viewModelScope.launch {
+            val target = runCatching {
+                chatRepository.messages(conversationId).firstOrNull { it.id == targetId }
+            }.getOrNull()
+            if (target == null) {
+                _uiState.update { it.copy(isSending = false) }
+                return@launch
+            }
+            streamAnswer(photoAttached = false, continuing = target)
+        }
+    }
+
     /**
      * Replaces a user message with [newText] and drops everything after it, then answers
      * again. The message keeps its attachments.
@@ -444,108 +561,102 @@ class ChatViewModel(
         return saved.isSuccess
     }
 
-    /** Streams an answer to the stored history into a placeholder, then persists it. */
-    private suspend fun streamAnswer(photoAttached: Boolean) {
+    /**
+     * Streams an answer to the stored history into a placeholder, then persists it. With
+     * [continuing] the stored answer is written on and replaced by the longer version.
+     */
+    private suspend fun streamAnswer(photoAttached: Boolean, continuing: MessageEntity? = null) {
         val placeholderId = -System.currentTimeMillis()
-        _uiState.update {
-            it.copy(
-                messages = it.messages + ChatMessage(
+        activeAnswers += conversationId
+        continuingId = continuing?.id
+        _uiState.update { state ->
+            state.copy(
+                messages = state.messages.filterNot { it.id == continuing?.id } + ChatMessage(
                     id = placeholderId,
                     isUser = false,
-                    content = "",
-                    isThinking = true
+                    content = continuing?.content.orEmpty(),
+                    reasoning = continuing?.reasoning,
+                    isThinking = continuing == null
                 )
             )
         }
 
+        val settings = settingsRepository.state.value
         val model = _uiState.value.threadModel
-        val context = buildContext(model)
-        val searchEnabled = settingsRepository.state.value.webSearch
-        val system = buildSystemPrompt(context.summary, photoAttached, searchEnabled)
-
-        val builder = StringBuilder()
-        val thoughts = StringBuilder()
-        var failed = false
-        // The last round stopped at the token limit: the answer is cut off, not finished.
-        var truncated = false
-        var usage: TokenUsage? = null
-        var status: String? = null
+        val options = _uiState.value.options
         // Search results the answer used; stored with it so follow-up questions still see them.
         val searchFiles = mutableListOf<Attachment>()
-
-        // Shows the streamed answer and thinking so far; inline <think> blocks are split off.
-        // A reply that may still turn into a <search> request is held back.
-        fun render() {
-            val (raw, streamed) = synchronized(builder) { builder.toString() to thoughts.toString() }
-            val (answer, reasoning) = splitReasoning(raw, streamed)
-            val shown = if (searchEnabled && SearchProtocol.mayBeRequest(answer)) "" else answer
-            _uiState.update { current ->
-                current.copy(
-                    messages = current.messages.map { message ->
-                        if (message.id == placeholderId) {
-                            message.copy(
-                                content = shown,
-                                reasoning = reasoning,
-                                isThinking = shown.isEmpty(),
-                                status = status
-                            )
-                        } else {
-                            message
-                        }
-                    }
-                )
-            }
-        }
-
-        val job = viewModelScope.launch {
-            var messages = context.messages
-            var round = 0
-            while (true) {
-                truncated = false
-                aiClient.stream(
-                    systemPrompt = system,
-                    messages = messages,
-                    model = model,
-                    onText = { delta ->
-                        synchronized(builder) { builder.append(delta) }
-                        render()
-                    },
-                    onReasoning = { delta ->
-                        synchronized(builder) { thoughts.append(delta) }
-                        render()
-                    },
-                    onError = { error ->
-                        failed = true
-                        ErrorLog.record("chat", "${error::class.simpleName}: ${error.userMessage}")
-                        _uiState.update { it.copy(banner = bannerFor(error, model)) }
-                    },
-                    onUsage = { usage = usage?.plus(it) ?: it },
-                    onTruncated = { truncated = true }
-                ).collect { }
-
-                if (failed || !searchEnabled || round >= SearchProtocol.MAX_ROUNDS) break
-                val raw = synchronized(builder) { builder.toString() }
-                val (inlineThoughts, answer) = ThinkTags.split(raw)
-                val queries = SearchProtocol.parseRequest(answer) ?: break
-
-                // Run the search, then ask again with the results as the next user turn.
-                round++
-                status = "🔍 ${queries.joinToString(", ")} 검색 중…"
-                synchronized(builder) {
-                    builder.setLength(0)
-                    inlineThoughts?.let { thoughts.append(it) }
-                    if (thoughts.isNotEmpty()) thoughts.append("\n\n")
-                }
-                render()
+        val session = AnswerSession(
+            ai = aiClient,
+            search = { queries, finalRound ->
                 val report = webSearch.run(queries)
                 report.errors.forEach { ErrorLog.record("search", it) }
-                val results = SearchProtocol.resultsMessage(report, finalRound = round >= SearchProtocol.MAX_ROUNDS)
+                val results = SearchProtocol.resultsMessage(report, finalRound)
                 if (report.hits.isNotEmpty()) {
                     searchFiles += AttachmentStore.saveText(appContext, "🔍 ${queries.first()}".take(60), results)
                 }
-                messages = messages + AiMessage(AiRole.ASSISTANT, answer.trim()) + AiMessage(AiRole.USER, results)
-                status = null
-                render()
+                results
+            }
+        )
+        val previous = AnswerMeta.decode(continuing?.meta)
+        val earlierReasoning = continuing?.reasoning
+
+        fun reasoningOf(snapshot: AnswerSnapshot): String? =
+            listOfNotNull(earlierReasoning, snapshot.reasoning).joinToString("\n\n").ifBlank { null }
+
+        fun render(snapshot: AnswerSnapshot) = _uiState.update { current ->
+            current.copy(
+                messages = current.messages.map { message ->
+                    if (message.id != placeholderId) return@map message
+                    message.copy(
+                        content = snapshot.text,
+                        reasoning = reasoningOf(snapshot),
+                        isThinking = snapshot.text.isEmpty(),
+                        status = snapshot.status
+                    )
+                }
+            )
+        }
+
+        val changed = AtomicBoolean(false)
+        val job = viewModelScope.launch {
+            val painter = launch {
+                var savedAt = System.currentTimeMillis()
+                while (true) {
+                    delay(RENDER_INTERVAL_MS)
+                    if (!changed.getAndSet(false)) continue
+                    val snapshot = withContext(Dispatchers.Default) { session.snapshot }
+                    render(snapshot)
+                    val now = System.currentTimeMillis()
+                    if (now - savedAt >= PARTIAL_SAVE_INTERVAL_MS && snapshot.text.isNotBlank()) {
+                        savedAt = now
+                        val meta = answerMeta(snapshot, model, previous, stopped = false)
+                        drafts.savePartial(
+                            conversationId,
+                            PartialAnswer(snapshot.text, reasoningOf(snapshot), meta.encode(), now, continuing?.id)
+                        )
+                    }
+                }
+            }
+            try {
+                val context = buildContext(model, before = continuing?.id ?: Long.MAX_VALUE)
+                // A continuation must not turn into a new search.
+                val searchEnabled = settings.webSearch && continuing == null
+                session.run(
+                    AnswerRequest(
+                        system = buildSystemPrompt(context.summary, photoAttached, searchEnabled, options),
+                        messages = context.messages,
+                        model = model,
+                        maxTokens = settings.outputTokens(options.maxOutputTokens),
+                        options = RequestOptions(EffortChoice.fromId(options.effort) ?: settings.effort),
+                        autoContinue = settings.autoContinue,
+                        searchEnabled = searchEnabled,
+                        continueFrom = continuing?.content.orEmpty()
+                    ),
+                    onChange = { changed.set(true) }
+                )
+            } finally {
+                painter.cancel()
             }
         }
         streamJob = job
@@ -556,30 +667,68 @@ class ChatViewModel(
             job.join()
         } finally {
             withContext(NonCancellable) {
-                val (raw, streamed) = synchronized(builder) { builder.toString() to thoughts.toString() }
-                val (answer, reasoning) = splitReasoning(raw, streamed)
-                // A request still pending after the last round (or a stop mid-search) is not an answer.
-                val finalText = if (searchEnabled) SearchProtocol.stripRequests(answer) else answer.trim()
                 val stored = finishAnswer(
-                    placeholderId,
-                    finalText,
-                    failed,
+                    placeholderId = placeholderId,
+                    snapshot = session.snapshot,
+                    reasoning = reasoningOf(session.snapshot),
                     stopped = job.isCancelled,
-                    usage = usage,
-                    reasoning = reasoning,
+                    model = model,
+                    continuing = continuing,
                     attachments = searchFiles
                 )
                 if (!stored) AttachmentStore.deleteAll(searchFiles)
-                if (stored && truncated && !job.isCancelled) {
-                    _uiState.update {
-                        it.copy(banner = "답변이 길이 제한에 걸려 중간에 끊겼습니다. \"이어서\"라고 보내면 계속 씁니다.")
-                    }
+                val unsaved = session.snapshot.text
+                if (!stored && continuing == null && unsaved.isNotBlank()) {
+                    // The database refused the answer (storage full): keep it for the next start.
+                    val meta = answerMeta(session.snapshot, model, null, job.isCancelled)
+                    drafts.savePartial(
+                        conversationId,
+                        PartialAnswer(unsaved, reasoningOf(session.snapshot), meta.encode(), System.currentTimeMillis())
+                    )
+                } else {
+                    drafts.clearPartial(conversationId)
                 }
+                activeAnswers -= conversationId
                 if (streamJob === job) streamJob = null
             }
         }
     }
 
+    /** What the answer's footer shows; a continued answer adds up both parts. */
+    private fun answerMeta(
+        snapshot: AnswerSnapshot,
+        model: String?,
+        previous: AnswerMeta?,
+        stopped: Boolean
+    ): AnswerMeta {
+        val report = snapshot.report
+        val settings = settingsRepository.state.value
+        val stop = when {
+            stopped -> StopReason.STOPPED
+            snapshot.error != null -> StopReason.ERROR
+            else -> report?.stop ?: StopReason.COMPLETE
+        }
+        val reasoningTokens = listOfNotNull(previous?.reasoningTokens, snapshot.usage?.reasoningTokens)
+        val cost = snapshot.usage?.let {
+            settings.costUsd(it.promptTokens.toLong(), it.completionTokens.toLong())
+        }
+        return AnswerMeta(
+            model = model ?: settings.model,
+            effortSent = report?.sentEffort?.wire,
+            effortConfirmed = report?.confirmedEffort,
+            maxTokens = report?.maxTokens ?: 0,
+            limitedByServer = report?.maxTokensLimitedByServer ?: false,
+            reasoningTokens = reasoningTokens.takeIf { it.isNotEmpty() }?.sum(),
+            firstTokenMs = previous?.firstTokenMs ?: snapshot.firstTokenMs,
+            durationMs = (previous?.durationMs ?: 0L) + snapshot.durationMs,
+            stop = stop.name,
+            providerReason = report?.providerReason,
+            continues = (previous?.continues ?: 0) + snapshot.continues,
+            costUsd = listOfNotNull(previous?.costUsd, cost).takeIf { it.isNotEmpty() }?.sum(),
+            receivedChars = (previous?.receivedChars ?: 0) + (report?.receivedChars ?: 0),
+            storedChars = snapshot.text.length
+        )
+    }
 
     /**
      * Replaces the streaming placeholder with the stored answer. A stop before any text
@@ -588,77 +737,91 @@ class ChatViewModel(
      */
     private suspend fun finishAnswer(
         placeholderId: Long,
-        finalText: String,
-        failed: Boolean,
-        stopped: Boolean,
-        usage: TokenUsage?,
+        snapshot: AnswerSnapshot,
         reasoning: String?,
-        attachments: List<Attachment> = emptyList()
+        stopped: Boolean,
+        model: String?,
+        continuing: MessageEntity?,
+        attachments: List<Attachment>
     ): Boolean {
-        val hasAnswer = finalText.isNotEmpty()
-        val keptAttachments = if (hasAnswer) attachments else emptyList()
-        val content = when {
-            hasAnswer -> finalText
-            stopped -> null
-            failed -> "응답을 받지 못했습니다. 다시 시도해 주세요."
-            else -> "응답이 비어 있습니다."
-        }
+        val answer = snapshot.text.trim()
+        val hasAnswer = answer.isNotEmpty()
+        val error = snapshot.error
+        val meta = answerMeta(snapshot, model, AnswerMeta.decode(continuing?.meta), stopped)
+        if (error != null) ErrorLog.record("chat", "${error::class.simpleName}: ${error.userMessage}")
 
         // The thread may have been deleted mid-answer; then there is nothing to write into.
-        val persistedId = content?.let {
-            runCatching {
+        val stored = runCatching {
+            if (continuing != null) {
+                fun total(before: Int?, added: Int?) = listOfNotNull(before, added).takeIf { it.isNotEmpty() }?.sum()
+                // Nothing new arrived: the stored answer stays exactly as it was.
+                answer.length > continuing.content.length && chatRepository.updateAnswer(
+                    messageId = continuing.id,
+                    content = answer,
+                    promptTokens = total(continuing.promptTokens, snapshot.usage?.promptTokens),
+                    completionTokens = total(continuing.completionTokens, snapshot.usage?.completionTokens),
+                    reasoning = reasoning,
+                    meta = meta.encode()
+                )
+            } else {
+                val content = when {
+                    hasAnswer -> answer
+                    stopped -> return@runCatching false
+                    error != null -> "응답을 받지 못했습니다. 다시 시도해 주세요."
+                    else -> "응답이 비어 있습니다."
+                }
                 chatRepository.appendMessage(
                     conversationId = conversationId,
                     role = ROLE_ASSISTANT,
-                    content = it,
-                    isError = !hasAnswer,
-                    promptTokens = usage?.promptTokens,
-                    completionTokens = usage?.completionTokens,
-                    reasoning = reasoning,
-                    attachmentsJson = AttachmentCodec.encode(keptAttachments)
-                )
-            }.getOrNull()
-        }
-
-        _uiState.update { current ->
-            val withoutPlaceholder = current.messages.filterNot { it.id == placeholderId }
-            // The DB echo may already have added the stored row; never add it twice
-            // (duplicate LazyColumn keys crash).
-            val alreadyShown = withoutPlaceholder.any { it.id == persistedId }
-            val messages = if (content == null || persistedId == null || alreadyShown) {
-                withoutPlaceholder
-            } else {
-                withoutPlaceholder + ChatMessage(
-                    id = persistedId,
-                    isUser = false,
                     content = content,
                     isError = !hasAnswer,
-                    promptTokens = usage?.promptTokens,
-                    completionTokens = usage?.completionTokens,
+                    promptTokens = snapshot.usage?.promptTokens,
+                    completionTokens = snapshot.usage?.completionTokens,
                     reasoning = reasoning,
-                    attachments = keptAttachments
+                    attachmentsJson = AttachmentCodec.encode(if (hasAnswer) attachments else emptyList()),
+                    meta = meta.encode()
                 )
+                hasAnswer
             }
-            current.copy(isSending = false, messages = messages)
+        }.getOrDefault(false)
+
+        continuingId = null
+        val messages = runCatching { chatRepository.messages(conversationId).map { it.toUi() } }.getOrNull()
+        val notice = when {
+            stopped -> null
+            error != null -> bannerFor(error, model)
+            continuing != null && !stored -> "이어서 쓸 내용을 받지 못했습니다."
+            hasAnswer && !stored -> "답변을 저장하지 못했습니다. 저장 공간을 확인한 뒤 앱을 다시 열면 되살립니다."
+            hasAnswer && meta.stopReason != StopReason.COMPLETE -> meta.stopReason.userText
+            else -> null
         }
-        return hasAnswer && persistedId != null
+        _uiState.update { current ->
+            current.copy(
+                isSending = false,
+                messages = messages ?: current.messages.filterNot { it.id == placeholderId },
+                banner = notice ?: current.banner
+            )
+        }
+        return stored
     }
 
-    /** (answer, reasoning): streamed thinking plus any inline <think> block. */
-    private fun splitReasoning(raw: String, streamed: String): Pair<String, String?> {
-        val (inline, answer) = ThinkTags.split(raw)
-        val reasoning = listOfNotNull(streamed.trim().ifEmpty { null }, inline?.ifEmpty { null })
-            .joinToString("\n\n")
-            .ifEmpty { null }
-        return answer to reasoning
-    }
-
-    private fun buildSystemPrompt(summary: String?, photoAttached: Boolean, webSearch: Boolean): String = buildString {
+    private fun buildSystemPrompt(
+        summary: String?,
+        photoAttached: Boolean,
+        webSearch: Boolean,
+        options: ConversationOptions
+    ): String = buildString {
         append(Prompts.SYSTEM)
         if (webSearch) append("\n\n").append(SearchProtocol.instructions(SearchProtocol.todayInKorea()))
         val custom = settingsRepository.state.value.customInstructions
         if (custom.isNotBlank()) {
             append("\n\n").append(Prompts.CUSTOM_INSTRUCTIONS_HEADER).append('\n').append(custom)
+        }
+        if (options.instructions.isNotBlank()) {
+            append("\n\n").append(Prompts.THREAD_INSTRUCTIONS_HEADER).append('\n').append(options.instructions)
+        }
+        AnswerDetail.entries.firstOrNull { it.id == options.detail }?.prompt?.takeIf { it.isNotBlank() }?.let {
+            append("\n\n").append(it)
         }
         if (!summary.isNullOrBlank()) {
             append("\n\n").append(Prompts.SUMMARY_HEADER).append('\n').append(summary)
@@ -677,8 +840,8 @@ class ChatViewModel(
      * [KEEP_AFTER_SUMMARY] are sent in full. If summarising fails, the oldest messages are
      * simply dropped as before.
      */
-    private suspend fun buildContext(model: String?): HistoryContext {
-        val all = chatRepository.messages(conversationId).filterNot { it.isError }
+    private suspend fun buildContext(model: String?, before: Long = Long.MAX_VALUE): HistoryContext {
+        val all = chatRepository.messages(conversationId).filter { !it.isError && it.id < before }
         val conversation = chatRepository.conversation(conversationId)
         var summary = conversation?.summary
         val upTo = conversation?.summaryUpToId ?: 0L
@@ -758,9 +921,8 @@ class ChatViewModel(
                     val content = AttachmentStore.readText(file)
                     if (content.isNotBlank()) {
                         if (isNotEmpty()) append("\n\n")
-                        append("### 첨부 파일: ${file.displayName}\n```\n")
-                        append(content)
-                        append("\n```")
+                        append("### 첨부 파일: ${file.displayName}\n")
+                        append(Prompts.fenced(content))
                     }
                 }
             }
@@ -811,11 +973,25 @@ class ChatViewModel(
 
     override fun onCleared() {
         super.onCleared()
-        // Photos picked but never sent would otherwise stay in app storage.
-        _uiState.value.pendingAttachments.forEach(AttachmentStore::delete)
+        // The last keystrokes may still be waiting for the delayed save. Unsent photos stay with
+        // the draft; deleting the thread removes them.
+        val draft = currentDraft(_uiState.value)
+        draftScope.launch { drafts.saveDraft(conversationId, draft) }
     }
 
     companion object {
+        /** Threads whose answer is being written right now, by any view model. */
+        private val activeAnswers: MutableSet<Long> = ConcurrentHashMap.newKeySet()
+
+        /** Outlives the view model so the final draft save is not cancelled with it. */
+        private val draftScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+        private const val DRAFT_SAVE_DELAY_MS = 400L
+
+        /** Redrawing for every token is wasted work; about 12 updates a second look smooth. */
+        private const val RENDER_INTERVAL_MS = 80L
+        private const val PARTIAL_SAVE_INTERVAL_MS = 2_000L
+
         const val ROLE_USER = "user"
         const val ROLE_ASSISTANT = "assistant"
 
@@ -856,7 +1032,8 @@ class ChatViewModel(
                     settingsRepository = settingsRepository,
                     aiClient = aiClient,
                     linkReader = ServiceLocator.links(),
-                    webSearch = ServiceLocator.webSearch(context)
+                    webSearch = ServiceLocator.webSearch(context),
+                    drafts = ServiceLocator.drafts(context)
                 )
             }
         }

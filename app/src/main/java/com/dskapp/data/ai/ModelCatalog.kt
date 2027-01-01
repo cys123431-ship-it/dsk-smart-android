@@ -51,8 +51,22 @@ object ModelCatalog {
     )
 
     private val CONTEXT_MARKERS = listOf(
-        "context length", "context window", "prompt is too long",
+        "context length", "context window", "maximum context", "prompt is too long",
     )
+
+    private const val NUMBER = "(\\d[\\d,]*)"
+
+    private val CONTEXT_SIZE = Regex("context (?:length|window|size)[^\\d]{0,40}$NUMBER")
+
+    private val INPUT_SIZES = listOf(
+        Regex("$NUMBER (?:tokens )?in (?:the|your) (?:messages|prompt|input)"),
+        Regex("$NUMBER (?:tokens )?from the (?:input|prompt)"),
+        Regex("$NUMBER (?:input|prompt) tokens"),
+        Regex("\\d > \\d[\\d,]* - $NUMBER"),
+    )
+
+    private const val CONTEXT_RESERVE = 64
+    private const val MIN_OUTPUT = 256
 
     private val INT_REGEX = Regex("(?<![.\\d])(\\d+)(?!\\.\\d)")
 
@@ -145,4 +159,28 @@ object ModelCatalog {
             .filter { it in 256 until requested }
             .maxOrNull()
     }
+
+    /** True when a rejection is about input plus output not fitting into the model's context. */
+    fun isContextError(message: String): Boolean {
+        val lower = message.lowercase()
+        return CONTEXT_MARKERS.any { lower.contains(it) }
+    }
+
+    /**
+     * An output size that fits next to this conversation, read from a context rejection.
+     * Null when the message is about something else or the input alone is too long.
+     */
+    fun contextFitFrom(message: String, requested: Int): Int? {
+        if (!isContextError(message)) return null
+        val lower = message.lowercase()
+        val context = CONTEXT_SIZE.find(lower)?.number()
+        val input = INPUT_SIZES.firstNotNullOfOrNull { it.find(lower)?.number() }
+        if (context != null && input != null) {
+            val room = context - input - CONTEXT_RESERVE
+            return room.takeIf { it in MIN_OUTPUT until requested }
+        }
+        return (requested / 2).takeIf { requested > 4096 }
+    }
+
+    private fun MatchResult.number(): Int? = groupValues[1].replace(",", "").toIntOrNull()
 }

@@ -1,6 +1,7 @@
 package com.dskapp.data.ai
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 /**
  * A single attached image. [base64Data] is raw base64 (no data: prefix); the client adds
@@ -27,15 +28,33 @@ enum class AiRole { USER, ASSISTANT }
 
 /** Every AI call returns one of these, so the UI never deals with raw exceptions. */
 sealed interface AiResult {
-    data class Success(val text: String, val usage: TokenUsage? = null) : AiResult
+    data class Success(
+        val text: String,
+        val usage: TokenUsage? = null,
+        val report: StreamReport? = null
+    ) : AiResult
     data class Failure(val error: AiError) : AiResult
 }
 
-/** Token counts reported by the server for one call. */
-data class TokenUsage(val promptTokens: Int, val completionTokens: Int) {
-    /** Totals across several calls for one answer (web search adds rounds). */
-    operator fun plus(other: TokenUsage) =
-        TokenUsage(promptTokens + other.promptTokens, completionTokens + other.completionTokens)
+/**
+ * Token counts reported by the server for one call. [reasoningTokens] is the part of
+ * [completionTokens] spent on thinking; null when the server does not tell.
+ */
+data class TokenUsage(
+    val promptTokens: Int,
+    val completionTokens: Int,
+    val reasoningTokens: Int? = null
+) {
+    /** Totals across several calls for one answer (search and continuation add rounds). */
+    operator fun plus(other: TokenUsage) = TokenUsage(
+        promptTokens + other.promptTokens,
+        completionTokens + other.completionTokens,
+        if (reasoningTokens == null && other.reasoningTokens == null) {
+            null
+        } else {
+            (reasoningTokens ?: 0) + (other.reasoningTokens ?: 0)
+        }
+    )
 }
 
 /** AUTO learns a server's Responses API requirement from an HTTP rejection. */
@@ -50,7 +69,9 @@ data class ProviderConfig(
     val apiKey: String,
     val model: String,
     val apiType: ApiType = ApiType.AUTO,
-    val modelKey: String = model
+    val modelKey: String = model,
+    /** JSON fields the user adds to every request of this server. */
+    val extraParams: JsonObject? = null
 ) {
     val isComplete: Boolean
         get() = baseUrl.isNotBlank() && apiKey.isNotBlank() && model.isNotBlank()
@@ -84,7 +105,12 @@ val AiError.userMessage: String
         is AiError.RateLimited -> "요청이 많습니다. 잠시 후 다시 시도해 주세요."
         is AiError.Network -> "서버에 연결할 수 없습니다. 주소와 네트워크를 확인해 주세요."
         // Long provider texts (stack traces, model lists) are cut so a snackbar stays readable.
-        is AiError.Provider -> "AI 서버 오류($status): ${message.take(200)}"
+        is AiError.Provider -> if (ModelCatalog.isContextError(message)) {
+            "대화와 첨부 내용이 이 모델의 입력 한도를 넘었습니다. 새 대화를 시작하거나 첨부를 줄이거나 " +
+                "입력이 큰 모델을 골라 주세요."
+        } else {
+            "AI 서버 오류($status): ${message.take(200)}"
+        }
         is AiError.ModelUnavailable -> if (serverSide) {
             // Listed by the provider but its backend is not running ("route unavailable").
             "모델 '${model.ifBlank { "선택한 모델" }}'은(는) 제공업체 목록에는 있지만 지금 AI 서버에서 " +

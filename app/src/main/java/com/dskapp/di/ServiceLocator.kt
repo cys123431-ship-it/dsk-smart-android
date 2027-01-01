@@ -4,6 +4,7 @@ import android.content.Context
 import com.dskapp.data.ai.AiClient
 import com.dskapp.data.ai.OpenAiCompatibleClient
 import com.dskapp.data.chat.ChatRepository
+import com.dskapp.data.chat.DraftStore
 import com.dskapp.data.commands.CommandRepository
 import com.dskapp.data.link.LinkReader
 import com.dskapp.data.search.DuckDuckGoSearch
@@ -12,6 +13,7 @@ import com.dskapp.data.search.SearchProviderType
 import com.dskapp.data.search.WebSearchProvider
 import com.dskapp.data.search.WebSearchRunner
 import com.dskapp.data.settings.SettingsRepository
+import java.io.File
 import okhttp3.OkHttpClient
 
 /**
@@ -29,6 +31,9 @@ object ServiceLocator {
 
     @Volatile
     private var chatRepository: ChatRepository? = null
+
+    @Volatile
+    private var draftStore: DraftStore? = null
 
     @Volatile
     private var aiClient: AiClient? = null
@@ -89,8 +94,16 @@ object ServiceLocator {
 
     fun chats(context: Context): ChatRepository =
         chatRepository ?: synchronized(this) {
-            chatRepository ?: ChatRepository.create(context.applicationContext).also {
+            chatRepository ?: ChatRepository.create(context.applicationContext, drafts(context)).also {
                 chatRepository = it
+            }
+        }
+
+    /** Unsent text and answers in progress, so neither is lost when Android kills the app. */
+    fun drafts(context: Context): DraftStore =
+        draftStore ?: synchronized(this) {
+            draftStore ?: DraftStore(File(context.applicationContext.filesDir, "drafts")).also {
+                draftStore = it
             }
         }
 
@@ -109,7 +122,8 @@ object ServiceLocator {
                     modelHealth = object : OpenAiCompatibleClient.ModelHealth {
                         override fun unavailable(model: String) = settings.markModelUnavailable(model)
                         override fun worked(model: String) = settings.markModelWorking(model)
-                    }
+                    },
+                    capabilities = settings.capabilities
                 ).also { aiClient = it }
             }
         }

@@ -22,7 +22,9 @@ data class ScheduledTask(
     val lastRunAt: Long? = null,
     val lastError: String? = null, // null after a successful run
     /** Run through the phone agent (open apps, scroll, read only) instead of a plain AI request. */
-    val usePhoneAgent: Boolean = false
+    val usePhoneAgent: Boolean = false,
+    /** EffortChoice id; null follows the app setting. */
+    val effort: String? = null
 ) {
     companion object {
         val ALL_DAYS: Set<Int> = (1..7).toSet()

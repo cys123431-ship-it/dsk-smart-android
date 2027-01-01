@@ -20,6 +20,7 @@ internal data class ChatRequest(
     val stream: Boolean = false,
     val temperature: Double? = null,
     @SerialName("stream_options") val streamOptions: StreamOptions? = null,
+    @SerialName("reasoning_effort") val reasoningEffort: String? = null,
     /**
      * Turn off hidden reasoning where the provider supports it (vLLM / SGLang style servers
      * accept this; others ignore unknown fields). Used only for the retry after a
@@ -132,10 +133,21 @@ internal data class ChatResponseMessage(
 internal data class ChatUsage(
     @SerialName("prompt_tokens") val promptTokens: Int = 0,
     @SerialName("completion_tokens") val completionTokens: Int = 0,
-    @SerialName("total_tokens") val totalTokens: Int = 0
+    @SerialName("total_tokens") val totalTokens: Int = 0,
+    @SerialName("completion_tokens_details") val completionDetails: OutputTokenDetails? = null
 ) {
-    fun toTokenUsage() = TokenUsage(promptTokens = promptTokens, completionTokens = completionTokens)
+    fun toTokenUsage() = TokenUsage(
+        promptTokens = promptTokens,
+        completionTokens = completionTokens,
+        reasoningTokens = completionDetails?.reasoningTokens
+    )
 }
+
+/** Same shape in both APIs, under a different field name. */
+@Serializable
+internal data class OutputTokenDetails(
+    @SerialName("reasoning_tokens") val reasoningTokens: Int? = null
+)
 
 /**
  * Streaming chunk: `choices[0].delta.content` carries the incremental text; with
@@ -144,7 +156,9 @@ internal data class ChatUsage(
 @Serializable
 internal data class ChatStreamChunk(
     val choices: List<ChatStreamChoice> = emptyList(),
-    val usage: ChatUsage? = null
+    val usage: ChatUsage? = null,
+    /** Some relays report a failure inside a 200 stream. */
+    val error: ChatErrorBody? = null
 )
 
 @Serializable

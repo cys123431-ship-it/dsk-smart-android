@@ -1,5 +1,9 @@
 package com.dskapp.ui.components
 
+import androidx.compose.foundation.clickable
+import com.dskapp.data.ai.StopReason
+import com.dskapp.ui.chat.AnswerDetailsDialog
+import com.dskapp.ui.chat.StopNotice
 import android.content.ClipData
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -77,7 +81,9 @@ fun MessageBubble(
     usageText: String? = null,
     isSpeaking: Boolean = false,
     onSpeak: () -> Unit = {},
-    onToggleBookmark: () -> Unit = {}
+    onToggleBookmark: () -> Unit = {},
+    canContinue: Boolean = false,
+    onContinue: () -> Unit = {}
 ) {
     if (message.isUser) {
         UserTurn(
@@ -97,7 +103,9 @@ fun MessageBubble(
             usageText = usageText,
             isSpeaking = isSpeaking,
             onSpeak = onSpeak,
-            onToggleBookmark = onToggleBookmark
+            onToggleBookmark = onToggleBookmark,
+            canContinue = canContinue,
+            onContinue = onContinue
         )
     }
 }
@@ -192,8 +200,20 @@ private fun AssistantTurn(
     usageText: String?,
     isSpeaking: Boolean,
     onSpeak: () -> Unit,
-    onToggleBookmark: () -> Unit
+    onToggleBookmark: () -> Unit,
+    canContinue: Boolean,
+    onContinue: () -> Unit
 ) {
+    var showDetails by rememberSaveable(message.id) { mutableStateOf(false) }
+    if (showDetails && message.meta != null) {
+        AnswerDetailsDialog(
+            promptTokens = message.promptTokens,
+            completionTokens = message.completionTokens,
+            meta = message.meta,
+            onDismiss = { showDetails = false }
+        )
+    }
+
     Row(modifier = modifier.fillMaxWidth()) {
         // Small brand avatar, like ChatGPT's logo column.
         Box(
@@ -245,6 +265,18 @@ private fun AssistantTurn(
                 )
             }
 
+            // Text is already on screen while the app asks for the rest of a cut-off answer.
+            if (!message.isThinking && message.status != null) {
+                Text(
+                    text = message.status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (message.id > 0 && message.meta != null && message.meta.stopReason != StopReason.COMPLETE) {
+                StopNotice(meta = message.meta, canContinue = canContinue, onContinue = onContinue)
+            }
+
             // Web search results the answer was based on: tap to see what was found.
             if (message.attachments.isNotEmpty()) {
                 FlowRow(
@@ -291,14 +323,18 @@ private fun AssistantTurn(
                             onClick = onRegenerate
                         )
                     }
-                    if (usageText != null) {
-                        Text(
-                            text = usageText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(start = 4.dp)
-                        )
-                    }
+                }
+                // Its own line: with time, cost and effort it no longer fits beside the icons.
+                if (usageText != null) {
+                    Text(
+                        text = if (message.meta != null) "$usageText · 자세히" else usageText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(enabled = message.meta != null) { showDetails = true }
+                            .padding(horizontal = 4.dp, vertical = 10.dp)
+                    )
                 }
             }
         }

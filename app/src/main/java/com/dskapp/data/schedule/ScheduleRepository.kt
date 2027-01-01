@@ -59,9 +59,19 @@ class ScheduleRepository(context: Context) {
         write(current)
     }
 
+    /** Links a task to its thread without touching the time of its last run. */
+    @Synchronized
+    fun setConversation(id: String, conversationId: Long) {
+        write(read().map { if (it.id == id) it.copy(conversationId = conversationId) else it })
+    }
+
     private fun read(): List<ScheduledTask> {
         val raw = prefs.getString(KEY_TASKS, null) ?: return emptyList()
-        return runCatching { json.decodeFromString(serializer, raw) }.getOrDefault(emptyList())
+        return runCatching { json.decodeFromString(serializer, raw) }.getOrElse {
+            // The next save would overwrite every task with an empty list; keep the original.
+            if (!prefs.contains(KEY_DAMAGED)) prefs.edit().putString(KEY_DAMAGED, raw).apply()
+            emptyList()
+        }
     }
 
     private fun write(tasks: List<ScheduledTask>) {
@@ -74,6 +84,7 @@ class ScheduleRepository(context: Context) {
     companion object {
         private const val PREFS_NAME = "dsk_schedule"
         private const val KEY_TASKS = "tasks"
+        private const val KEY_DAMAGED = "tasks_damaged"
 
         @Volatile
         private var instance: ScheduleRepository? = null

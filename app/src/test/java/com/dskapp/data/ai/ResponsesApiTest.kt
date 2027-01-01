@@ -86,7 +86,10 @@ class ResponsesApiTest {
         val fake = Fake { _, _ -> 200 to okJson }
         val result = fake.client().complete("시스템 지시", messages)
 
-        assertEquals(AiResult.Success("안녕하세요", TokenUsage(7, 3)), result)
+        val answer = result as AiResult.Success
+        assertEquals("안녕하세요", answer.text)
+        assertEquals(TokenUsage(7, 3), answer.usage)
+        assertEquals(StopReason.COMPLETE, answer.report?.stop)
         assertEquals(listOf("/v1/responses"), fake.paths)
         assertEquals(listOf(TokenUsage(7, 3)), fake.recordedUsage)
         assertEquals(listOf("@freegg/gpt-6.1-sol"), fake.worked)
@@ -97,7 +100,7 @@ class ResponsesApiTest {
         val fake = Fake { _, _ ->
             200 to """{"status":"completed","output_text":"대체 응답","unknown_field":true}"""
         }
-        assertEquals(AiResult.Success("대체 응답"), fake.client().complete("", messages))
+        assertEquals("대체 응답", (fake.client().complete("", messages) as AiResult.Success).text)
     }
 
     @Test

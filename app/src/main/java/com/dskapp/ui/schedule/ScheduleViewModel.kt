@@ -56,7 +56,7 @@ class ScheduleViewModel(
     fun save(task: ScheduledTask) {
         val resolved = if (task.id.isBlank()) task.copy(id = UUID.randomUUID().toString()) else task
         repository.upsert(resolved)
-        ScheduleAlarms.reschedule(appContext, resolved)
+        if (resolved.enabled) ScheduleAlarms.reschedule(appContext, resolved) else ScheduleAlarms.cancel(appContext, resolved.id)
     }
 
     fun setEnabled(id: String, enabled: Boolean) {

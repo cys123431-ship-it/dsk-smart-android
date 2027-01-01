@@ -23,6 +23,7 @@ data class BackupConversation(
     val updatedAt: Long,
     val isPinned: Boolean = false,
     val model: String? = null,
+    val options: String? = null,
     val messages: List<BackupMessage> = emptyList()
 )
 
@@ -37,7 +38,8 @@ data class BackupMessage(
     val completionTokens: Int? = null,
     val attachments: List<BackupAttachment> = emptyList(),
     val reasoning: String? = null,
-    val isBookmarked: Boolean = false
+    val isBookmarked: Boolean = false,
+    val meta: String? = null
 )
 
 /** [entry] is the file's name inside the zip's `files/` folder (e.g. `files/a1b2.png`). */

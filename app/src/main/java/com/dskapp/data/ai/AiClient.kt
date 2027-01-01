@@ -18,7 +18,8 @@ interface AiClient {
         systemPrompt: String,
         messages: List<AiMessage>,
         maxTokens: Int = DEFAULT_MAX_TOKENS,
-        model: String? = null
+        model: String? = null,
+        options: RequestOptions = RequestOptions()
     ): AiResult
 
     /**
@@ -28,17 +29,20 @@ interface AiClient {
      * thinking when the server streams it separately from the answer. [onTruncated] fires
      * when the server stopped because the answer hit the token limit (finish_reason
      * "length"), so the caller can say the text was cut off instead of looking finished.
+     * [onEnd] fires once with the reason the answer ended, unless [onError] was called.
      */
     fun stream(
         systemPrompt: String,
         messages: List<AiMessage>,
         maxTokens: Int = DEFAULT_MAX_TOKENS,
         model: String? = null,
+        options: RequestOptions = RequestOptions(),
         onText: (String) -> Unit,
         onError: (AiError) -> Unit,
         onUsage: (TokenUsage) -> Unit = {},
         onReasoning: (String) -> Unit = {},
-        onTruncated: () -> Unit = {}
+        onTruncated: () -> Unit = {},
+        onEnd: (StreamReport) -> Unit = {}
     ): Flow<Unit>
 
     /**
@@ -61,5 +65,8 @@ interface AiClient {
 
     companion object {
         const val DEFAULT_MAX_TOKENS = 8192
+
+        /** Asked for when the user sets no limit; lowered to the model's own limit if rejected. */
+        const val AUTO_MAX_TOKENS = 32768
     }
 }

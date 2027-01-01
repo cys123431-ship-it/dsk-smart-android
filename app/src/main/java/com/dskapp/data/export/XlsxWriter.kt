@@ -47,12 +47,15 @@ object XlsxWriter {
 
     private data class Sheet(val name: String, val blocks: List<MdBlock>)
 
+    /** Excel compares sheet names ignoring case, so "Data" and "data" would corrupt the file. */
     private fun uniqueName(candidate: String, existing: List<Sheet>): String {
-        if (existing.none { it.name == candidate }) return candidate
+        if (existing.none { it.name.equals(candidate, ignoreCase = true) }) return candidate
         var suffix = 2
         while (true) {
-            val next = candidate.take(MAX_SHEET_NAME - 2) + suffix
-            if (existing.none { it.name == next }) return next
+            val tail = suffix.toString()
+            val head = candidate.take((MAX_SHEET_NAME - tail.length).coerceAtLeast(1))
+            val next = head + tail
+            if (existing.none { it.name.equals(next, ignoreCase = true) }) return next
             suffix++
         }
     }
@@ -196,5 +199,4 @@ object XlsxWriter {
 
     private fun plain(raw: String): String = MarkdownParser.stripInline(raw)
 }
-
 

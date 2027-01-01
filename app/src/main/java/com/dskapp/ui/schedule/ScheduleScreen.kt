@@ -1,5 +1,7 @@
 package com.dskapp.ui.schedule
 
+import com.dskapp.data.ai.EffortChoice
+import com.dskapp.ui.components.EffortPicker
 import android.Manifest
 import android.content.Intent
 import android.net.Uri
@@ -366,6 +368,7 @@ private fun TaskEditorDialog(
     }
     var model by remember { mutableStateOf(initial?.model) }
     var usePhone by remember { mutableStateOf(initial?.usePhoneAgent ?: false) }
+    var effort by remember { mutableStateOf(EffortChoice.fromId(initial?.effort)) }
     var showTimePicker by remember { mutableStateOf(false) }
     var modelMenuOpen by remember { mutableStateOf(false) }
 
@@ -459,6 +462,12 @@ private fun TaskEditorDialog(
                         )
                     }
                 }
+                // The phone agent decides step by step and does not use this setting.
+                if (!usePhone) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(text = "추론 단계", style = MaterialTheme.typography.bodyMedium)
+                    EffortPicker(selected = effort, onSelect = { effort = it }, defaultLabel = "앱 기본")
+                }
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -487,6 +496,7 @@ private fun TaskEditorDialog(
                             days = days,
                             model = model,
                             usePhoneAgent = usePhone,
+                            effort = effort?.id,
                         )
                     } else {
                         base.copy(
@@ -497,6 +507,7 @@ private fun TaskEditorDialog(
                             days = days,
                             model = model,
                             usePhoneAgent = usePhone,
+                            effort = effort?.id,
                         )
                     }
                     onSave(result)

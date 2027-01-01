@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 
 /** Repository over [ChatDao]; keeps ViewModels free of SQL details. */
-class ChatRepository(private val dao: ChatDao) {
+class ChatRepository(private val dao: ChatDao, private val drafts: DraftStore? = null) {
 
     fun observeConversations(): Flow<List<ConversationEntity>> = dao.observeConversations()
 
@@ -36,7 +36,8 @@ class ChatRepository(private val dao: ChatDao) {
         isError: Boolean = false,
         promptTokens: Int? = null,
         completionTokens: Int? = null,
-        reasoning: String? = null
+        reasoning: String? = null,
+        meta: String? = null
     ): Long {
         val now = System.currentTimeMillis()
         val id = dao.insertMessage(
@@ -49,12 +50,29 @@ class ChatRepository(private val dao: ChatDao) {
                 isError = isError,
                 promptTokens = promptTokens,
                 completionTokens = completionTokens,
-                reasoning = reasoning?.takeIf { it.isNotBlank() }
+                reasoning = reasoning?.takeIf { it.isNotBlank() },
+                meta = meta
             )
         )
         dao.touchConversation(conversationId, now)
         return id
     }
+
+    /** Replaces a stored answer with its continued version; false when it was deleted meanwhile. */
+    suspend fun updateAnswer(
+        messageId: Long,
+        content: String,
+        promptTokens: Int?,
+        completionTokens: Int?,
+        reasoning: String?,
+        meta: String?
+    ): Boolean = dao.updateAnswer(
+        messageId, content, promptTokens, completionTokens, reasoning?.takeIf { it.isNotBlank() }, meta
+    ) > 0
+
+    /** Request options of one thread; the defaults are stored as null. */
+    suspend fun setOptions(conversationId: Long, options: ConversationOptions) =
+        dao.setOptions(conversationId, options.takeUnless { it.isDefault }?.encode())
 
     /**
      * Removes [fromMessageId] and every later message of the thread (edit / regenerate).
@@ -97,6 +115,10 @@ class ChatRepository(private val dao: ChatDao) {
         val attachments = dao.getMessages(id).flatMap { AttachmentCodec.decode(it.attachmentsJson) }
         dao.deleteConversation(id)
         AttachmentStore.deleteAll(attachments)
+        drafts?.let { store ->
+            store.draft(id)?.let { AttachmentStore.deleteAll(AttachmentCodec.decode(it.attachmentsJson)) }
+            store.clear(id)
+        }
         if (dao.countConversations() == 0) createConversation()
     }
 
@@ -136,13 +158,17 @@ class ChatRepository(private val dao: ChatDao) {
         const val NEW_CONVERSATION_TITLE = "새 대화"
         private const val WELCOME_TITLE = "DSK 스마트 시작하기"
 
-        fun create(context: Context): ChatRepository {
+        fun create(context: Context, drafts: DraftStore? = null): ChatRepository {
             val db = androidx.room.Room.databaseBuilder(
                 context.applicationContext,
                 ChatDatabase::class.java,
                 ChatDatabase.NAME
-            ).addMigrations(ChatDatabase.MIGRATION_1_2, ChatDatabase.MIGRATION_2_3).build()
-            return ChatRepository(db.chatDao())
+            ).addMigrations(
+                ChatDatabase.MIGRATION_1_2,
+                ChatDatabase.MIGRATION_2_3,
+                ChatDatabase.MIGRATION_3_4
+            ).build()
+            return ChatRepository(db.chatDao(), drafts)
         }
     }
 }

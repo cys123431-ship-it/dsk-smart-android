@@ -1,5 +1,11 @@
 package com.dskapp.ui.chat
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -43,14 +49,24 @@ fun ChatContent(
     speakingId: Long? = null,
     onSpeak: (ChatMessage) -> Unit = {},
     onToggleBookmark: (Long) -> Unit = {},
+    onContinue: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
 
-    // Follow the stream: whenever the last message grows, keep it in view.
-    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.content?.length) {
-        if (state.messages.isNotEmpty()) {
-            listState.animateScrollToItem(state.messages.lastIndex)
+    // Follow the newest text until the user scrolls up to read; coming back to the end resumes.
+    var follow by rememberSaveable { mutableStateOf(true) }
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress to listState.canScrollForward }.collect { (moving, more) ->
+            if (moving) follow = !more
+        }
+    }
+    LaunchedEffect(state.messages.size) { follow = true }
+    val last = state.messages.lastOrNull()
+    LaunchedEffect(state.messages.size, last?.content?.length, last?.reasoning?.length) {
+        // The offset is clamped to the end: an answer taller than the screen shows its last lines.
+        if (follow && state.messages.isNotEmpty()) {
+            listState.scrollToItem(state.messages.lastIndex, Int.MAX_VALUE / 2)
         }
     }
 
@@ -76,7 +92,9 @@ fun ChatContent(
                         canRegenerate = message.id == state.regenerableId,
                         onEdit = { text -> onEdit(message.id, text) },
                         onRegenerate = onRegenerate,
-                        usageText = usageText(message),
+                        usageText = answerFooterText(message.promptTokens, message.completionTokens, message.meta),
+                        canContinue = message.id == state.continuableId,
+                        onContinue = onContinue,
                         isSpeaking = message.id == speakingId,
                         onSpeak = { onSpeak(message) },
                         onToggleBookmark = { onToggleBookmark(message.id) }
@@ -85,13 +103,6 @@ fun ChatContent(
             }
         }
     }
-}
-
-/** "입력 1,234 · 출력 567 토큰" under an answer when the server reported usage. */
-private fun usageText(message: ChatMessage): String? {
-    val prompt = message.promptTokens ?: return null
-    val completion = message.completionTokens ?: return null
-    return "입력 ${"%,d".format(prompt)} · 출력 ${"%,d".format(completion)} 토큰"
 }
 
 /** ChatGPT-style greeting plus tappable suggestion chips. */

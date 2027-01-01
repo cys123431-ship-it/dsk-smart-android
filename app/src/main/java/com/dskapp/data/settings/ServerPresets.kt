@@ -17,7 +17,9 @@ data class ServerState(
     val baseUrl: String,
     val apiType: ApiType,
     val hasKey: Boolean,
-    val models: List<String>
+    val models: List<String>,
+    /** Extra JSON fields the user adds to every request; blank when none. */
+    val extraParams: String = ""
 )
 
 object ServerPresets {
